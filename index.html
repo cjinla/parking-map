@@ -57,6 +57,8 @@ input,select{width:100%;font:inherit;color:var(--ink);background:var(--card);bor
 .facts span{display:block;color:var(--mute);font-size:.78rem;font-weight:650;text-transform:uppercase;letter-spacing:.03em}
 .facts b{display:block;margin-top:2px;font-size:1rem}
 .warn{border-left:6px solid var(--limit)}
+.buswarn{border-left:6px solid var(--no)}
+button.paybig,a.paybig{font-size:1.2rem;padding:20px 14px;min-height:64px}
 .day{margin-top:10px}
 .day h3{margin:0 0 6px;font-size:1rem}
 .bar{display:flex;height:14px;border-radius:999px;overflow:hidden;background:var(--line)}
@@ -113,6 +115,8 @@ input,select{width:100%;font:inherit;color:var(--ink);background:var(--card);bor
 </details>
 <button id="watchpark" class="alt" type="button">Watch for when I park</button>
 <button id="autosetup" class="alt" type="button">Set up auto-park</button>
+<button id="paysetup" class="alt" type="button">Set up pay shortcut</button>
+<button id="garageshome" class="alt" type="button">Garages nearby</button>
 <button id="alertsettings" class="alt" type="button">Alert times</button>
 <button id="permits" class="alt" type="button">My permit districts</button>
 <button id="holidays" class="alt" type="button">City holidays</button>
@@ -250,6 +254,13 @@ function show(d, gpsNote){
   if (d.distance_m != null) h += '<p>'+(d.distance_m < 8 ? "You are at this meter." : "About "+esc(d.distance_m)+" m from this meter.")+'</p>';
   if (d.searched) h += '<p>Searched near '+esc(d.searched)+'.</p>';
   h += '</div>';
+  if (d.bus && d.bus.alert) {
+    h += '<div class="box buswarn"><p class="eyebrow">Bus lane camera</p><p><b>'+esc(d.bus.headline)+'</b></p><p>'+esc(d.bus.detail)+'</p>';
+    if (d.bus.able_url) h += '<a class="btn alt" href="'+esc(d.bus.able_url)+'">LADOT: bus lane cameras</a></div>';
+    else h += '</div>';
+  } else if (d.bus && d.bus.status === "unknown") {
+    h += '<div class="box"><p><b>Bus lane: Unknown</b></p><p>'+esc(d.bus.detail)+'</p></div>';
+  }
   var facts = d.facts || {};
   h += '<div class="facts"><div><span>Time limit</span><b>'+esc(facts.time_limit || "Not in the city data")+'</b></div>';
   h += '<div><span>Meter</span><b>'+esc(facts.meter || "No meter nearby")+'</b></div></div>';
@@ -273,6 +284,8 @@ function show(d, gpsNote){
     }
     h += '<button id="nearby" class="alt" type="button">Find a legal spot nearby</button>';
     h += '<div id="nearbybox"></div>';
+    h += '<button id="garages" class="alt" type="button">Garages nearby</button>';
+    h += '<div id="garagebox"></div>';
   }
   if (gpsNote) h += '<div class="box warn">'+esc(gpsNote)+'</div>';
   if (d.reports && d.reports.length) {
@@ -282,7 +295,8 @@ function show(d, gpsNote){
       h += '<button type="button" class="alt" data-confirm="'+esc(r.id)+'">Still true</button></div>';
     });
   }
-  (d.warnings || []).forEach(function(w){h += '<div class="box warn">'+esc(w)+'</div>'});
+  var busText = d.bus && d.bus.warning;
+  (d.warnings || []).forEach(function(w){ if (busText && w === busText) return; h += '<div class="box warn">'+esc(w)+'</div>'});
   (d.gaps || []).forEach(function(g){h += '<div class="box">'+esc(g.text)+'</div>'});
   if (d.timeline && d.timeline.length){
     h += '<h2>Today and the next days</h2>';
@@ -328,6 +342,8 @@ function show(d, gpsNote){
   if (have) have.addEventListener("click", function(){savePermitName(spot.permit_district); recheck(true)});
   var nearby = document.getElementById("nearby");
   if (nearby) nearby.addEventListener("click", findNearby);
+  var garages = document.getElementById("garages");
+  if (garages) garages.addEventListener("click", function(){ renderGarages(spot.lat, spot.lng, document.getElementById("garagebox")); });
   document.querySelectorAll("[data-side]").forEach(function(btn){
     btn.addEventListener("click", function(){
       var side = btn.getAttribute("data-side") || "";
@@ -486,12 +502,14 @@ function savePark(){
   if (sub) body.subscription = sub;
   body.settings = settingsPayload(loadSettings());
   if (scanId) body.scan_id = scanId;
+  var token = localStorage.getItem("la-device-token");
+  if (token) body.token = token;
   fetch("/park", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)})
     .then(function(r){if(!r.ok) throw 0; return r.json()})
     .then(function(d){
       var saved = {id:d.id, alarm_at:d.alarm_at, reason:d.reason, headline:d.headline, address:d.address || d.segment,
         lat:body.lat, lng:body.lng, sign:body.sign, has_permit:body.has_permit, reminders:d.reminders || [],
-        meter: !!spot.meter_used, space_id: spot.space_id || ""};
+        meter: !!spot.meter_used, space_id: spot.space_id || "", bus: (spot && spot.bus) || d.bus || null};
       localStorage.setItem(KEY, JSON.stringify(saved));
       showParked(saved);
     })
@@ -511,13 +529,19 @@ function showParked(saved){
     var prefs = loadSettings();
     h += '<p class="hint">Calendar alarms: '+esc(prefs.lead1)+' minutes before, '+esc(prefs.lead2)+' minutes before, and at the deadline. This still rings if the server is asleep.</p>';
   }
+  if (saved.bus && saved.bus.alert) {
+    h += '<div class="box buswarn"><p class="eyebrow">Bus lane camera</p><p>'+esc(saved.bus.detail || saved.bus.warning || "")+'</p></div>';
+  }
   if (saved.lat != null && saved.lng != null) {
     h += '<p>Saved pin '+esc(Number(saved.lat).toFixed(5))+', '+esc(Number(saved.lng).toFixed(5))+'</p>';
     h += '<a class="btn" href="https://maps.apple.com/?daddr='+encodeURIComponent(saved.lat+","+saved.lng)+'&dirflg=w">Directions</a>';
   }
+  var zoneSaved = "";
+  try { zoneSaved = localStorage.getItem("la-meter-zone") || ""; } catch (e) {}
+  h += '<label for="zone">Zone number on the meter sticker</label><input id="zone" inputmode="numeric" autocomplete="off" placeholder="17126" value="'+esc(zoneSaved)+'">';
+  h += '<button id="payextend" class="paybig" type="button">Pay / extend</button><div id="paylinks"></div>';
+  h += '<p class="hint">Text-to-pay uses 77447 and the zone. This app does not charge a card. CarPlay cannot show this page.</p>';
   if (saved.meter) {
-    h += '<label for="zone">Zone number on the meter sticker</label><input id="zone" inputmode="numeric" placeholder="17126">';
-    h += '<button id="payopen" type="button">Pay the meter</button><div id="paylinks"></div>';
     h += '<p class="hint">Add meter time. The wheels are hours and minutes from now.</p>';
     h += '<div class="wheel" id="wheel"><div id="wheelh"></div><div id="wheelm"></div></div>';
     h += '<button id="paidgo" class="alt" type="button">Update the alarm</button>';
@@ -535,8 +559,8 @@ function showParked(saved){
   var ics = document.getElementById("ics");
   if (ics) ics.addEventListener("click", unlock);
   fillWheel();
-  var payopen = document.getElementById("payopen");
-  if (payopen) payopen.addEventListener("click", function(){openPay(saved)});
+  var payextend = document.getElementById("payextend");
+  if (payextend) payextend.addEventListener("click", function(){openPay(saved)});
   var paidgo = document.getElementById("paidgo");
   if (paidgo) paidgo.addEventListener("click", function(){updatePaid(saved)});
   loadHelp();
@@ -544,8 +568,24 @@ function showParked(saved){
   document.getElementById("moved").addEventListener("click", moved);
   document.getElementById("snooze").addEventListener("click", function(){snooze(saved)});
   document.getElementById("silence").addEventListener("click", function(){clearTimers(); this.hidden = true});
-  if (!when) return;
+  if (!when) {
+    (saved.reminders || []).forEach(function(r){
+      if (r.kind !== "bus") return;
+      var busBanner = document.getElementById("banner");
+      var busText = (saved.bus && (saved.bus.detail || saved.bus.warning)) || saved.reason || "Bus lane camera. $293 citations start January 2, 2027.";
+      if (busBanner) busBanner.innerHTML = '<div class="alarm" role="alert"><strong>Bus lane camera</strong><p>'+esc(busText)+'</p></div>';
+      beep(true, false);
+    });
+    return;
+  }
   function fire(kind, level){
+    if (kind === "bus") {
+      var busBanner = document.getElementById("banner");
+      var busText = (saved.bus && (saved.bus.detail || saved.bus.warning)) || saved.reason || "Bus lane camera. $293 citations start January 2, 2027.";
+      if (busBanner) busBanner.innerHTML = '<div class="alarm" role="alert"><strong>Bus lane camera</strong><p>'+esc(busText)+'</p></div>';
+      beep(true, false);
+      return;
+    }
     var urgent = level === "final" || kind === "now" || kind === "repeat";
     var sweep = level === "loud" || (kind === "5" && /sweep/i.test(saved.reason || ""));
     var banner = document.getElementById("banner");
@@ -781,7 +821,7 @@ function maybeAutopark(){
       body:JSON.stringify({token: token, lat: p.coords.latitude, lng: p.coords.longitude})})
       .then(function(r){if(!r.ok) throw 0; return r.json()})
       .then(function(d){
-        var saved = {id:d.id, alarm_at:d.alarm_at, reason:d.reason, headline:d.headline || d.message, address:d.address, lat:d.lat, lng:d.lng, reminders:d.reminders || []};
+        var saved = {id:d.id, alarm_at:d.alarm_at, reason:d.reason, headline:d.headline || d.message, address:d.address, lat:d.lat, lng:d.lng, reminders:d.reminders || [], bus:d.bus || null};
         localStorage.setItem(KEY, JSON.stringify(saved));
         showParked(saved);
         var banner = document.getElementById("banner");
@@ -906,13 +946,93 @@ function findNearby(){
   }).catch(function(){box.innerHTML = '<p class="hint">Couldn’t look nearby. Try again.</p>'});
 }
 function openPay(saved){
-  var zone = document.getElementById("zone");
-  var q = "zone=" + encodeURIComponent(zone ? zone.value : "") + "&space=" + encodeURIComponent(saved.space_id || "");
-  fetch("/pay?"+q).then(function(r){return r.json()}).then(function(d){
-    var box = document.getElementById("paylinks");
+  var zoneEl = document.getElementById("zone");
+  var zone = zoneEl ? zoneEl.value : "";
+  var digits = String(zone || "").replace(/\D/g, "");
+  try { if (digits) localStorage.setItem("la-meter-zone", digits); } catch (e) {}
+  var box = document.getElementById("paylinks");
+  if (box) box.innerHTML = '<p class="hint">Opening pay links…</p>';
+  ensureToken().then(function(token){
+    return fetch("/api/carpay", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({token: token, zone: zone, park_id: saved.id})});
+  }).then(function(r){return r.json().then(function(d){return {ok:r.ok, d:d}})}).then(function(res){
+    var pay = res.ok ? res.d : {};
+    var q = "zone=" + encodeURIComponent(digits) + "&space=" + encodeURIComponent(saved.space_id || "");
+    return fetch("/pay?"+q).then(function(r){return r.json()}).then(function(d){return {pay: pay, links: d}});
+  }).then(function(both){
     if (!box) return;
-    box.innerHTML = (d.links || []).map(function(l){return '<a class="btn" href="'+esc(l.url)+'">'+esc(l.name)+'</a>'}).join("") + '<p class="hint">'+esc(d.note || "")+'</p><p class="hint">'+esc(d.integration || "")+'</p>';
-  });
+    var pay = both.pay || {}, links = (both.links && both.links.links) || [];
+    var h = "";
+    if (pay.sms) h += '<a class="btn paybig" href="'+esc(pay.sms)+'">'+esc(pay.sms_label || "Text the zone to 77447")+'</a>';
+    else h += '<a class="btn" href="'+esc(pay.parkmobile_url || "https://app.parkmobile.io/search/")+'">Open ParkMobile</a>';
+    links.forEach(function(l){
+      if (!l.url || (pay.sms && l.url.indexOf("sms:") === 0)) return;
+      h += '<a class="btn alt" href="'+esc(l.url)+'">'+esc(l.name)+'</a>';
+    });
+    h += '<p class="hint">'+esc(pay.message || both.links.note || "")+'</p>';
+    h += '<p class="hint">'+esc(pay.carplay || "")+'</p>';
+    box.innerHTML = h;
+  }).catch(function(){ if (box) box.innerHTML = '<p class="hint">Couldn’t open pay links. Try again in a moment.</p>'; });
+}
+function localStamp(date){
+  function p(n){return (n < 10 ? "0" : "") + n}
+  return date.getFullYear()+"-"+p(date.getMonth()+1)+"-"+p(date.getDate())+"T"+p(date.getHours())+":"+p(date.getMinutes());
+}
+function renderGarages(lat, lng, box){
+  if (!box) return;
+  var start = new Date();
+  var end = new Date(start.getTime() + 2*60*60*1000);
+  box.innerHTML = '<div class="box"><p><b>Garages nearby</b></p><p class="hint">City-owned lots from LADOT’s list, plus links that open SpotHero, ParkWhiz, and PayByPhone for this time. The price is on their site. This app does not charge a card. Times are Los Angeles time.</p>'+
+    '<label for="gstart">Arrive</label><input id="gstart" type="datetime-local" value="'+localStamp(start)+'">'+
+    '<label for="gend">Leave</label><input id="gend" type="datetime-local" value="'+localStamp(end)+'">'+
+    '<button id="garagerefresh" type="button">Show garages</button><div id="garageresult"></div></div>';
+  function load(){
+    var result = document.getElementById("garageresult");
+    if (result) result.innerHTML = '<p class="hint">Looking up lots…</p>';
+    var qs = "lat="+encodeURIComponent(lat)+"&lng="+encodeURIComponent(lng)+
+      "&start="+encodeURIComponent(document.getElementById("gstart").value)+
+      "&end="+encodeURIComponent(document.getElementById("gend").value);
+    fetch("/garages?"+qs).then(function(r){if(!r.ok) throw 0; return r.json()}).then(function(d){
+      if (!result) return;
+      var h = '<p class="hint">'+esc(d.note || "")+'</p>';
+      if (d.quotes && d.quotes.enabled && d.quotes.quotes && d.quotes.quotes.length) {
+        h += '<ul class="spots">';
+        d.quotes.quotes.forEach(function(q){
+          h += '<li><b>'+esc(q.name || "Garage")+'</b>'+(q.price ? " · "+esc(q.price) : "")+' <span class="hint">partner price</span></li>';
+        });
+        h += '</ul>';
+      } else if (d.quotes && d.quotes.note) {
+        h += '<p class="hint">'+esc(d.quotes.note)+'</p>';
+      }
+      (d.lots || []).forEach(function(lot){
+        h += '<div class="box"><b>'+esc(lot.name)+'</b> · '+esc(lot.kind || "Lot")+' · '+esc(lot.distance_m)+' m';
+        if (lot.address) h += '<p>'+esc(lot.address)+'</p>';
+        var bits = [];
+        if (lot.hours) bits.push(lot.hours);
+        if (lot.hourly) bits.push(lot.hourly + " hourly, city list");
+        if (lot.daily) bits.push(lot.daily + " daily, city list");
+        if (lot.spaces) bits.push(lot.spaces + " spaces");
+        if (bits.length) h += '<p class="hint">'+esc(bits.join(" · "))+'</p>';
+        if (lot.city_price_note) h += '<p class="hint">'+esc(lot.city_price_note)+'</p>';
+        (lot.links || []).forEach(function(l){ h += '<a class="btn alt" href="'+esc(l.url)+'">'+esc(l.name)+'</a>'; });
+        h += '</div>';
+      });
+      h += '<p><b>All garages at this pin</b></p>';
+      (d.search || []).forEach(function(l){ h += '<a class="btn" href="'+esc(l.url)+'">'+esc(l.name)+'</a>'; });
+      if (!(d.lots || []).length) h += '<p class="hint">No city-owned lot in the list this close. The links above still search private garages.</p>';
+      result.innerHTML = h;
+    }).catch(function(){ if (result) result.innerHTML = '<p class="hint">Couldn’t look up garages. Try again in a moment.</p>'; });
+  }
+  document.getElementById("garagerefresh").addEventListener("click", load);
+  load();
+}
+function showGaragesHome(){
+  if (!navigator.geolocation) { say("This iPhone can’t share location. Check a spot first, then tap Garages nearby."); return; }
+  say("Finding your location…");
+  navigator.geolocation.getCurrentPosition(function(p){
+    out.innerHTML = '<div id="garagehome"></div>';
+    renderGarages(p.coords.latitude, p.coords.longitude, document.getElementById("garagehome"));
+  }, function(){ say("Location is off. Allow Location for Safari, or check a spot first."); }, {enableHighAccuracy:true, timeout:15000, maximumAge:10000});
 }
 function fillWheel(){
   function col(id, values, picked){
@@ -985,11 +1105,84 @@ function showHolidays(){
 function showTicketHelp(){
   say("Loading official links…");
   fetch("/help").then(function(r){return r.json()}).then(function(d){
+    var refund = d.sweeping_refund || {};
     var h = '<section class="box"><h2>Ticket or tow</h2><p>These are LADOT’s pages. A parked session can also export the sign photo names, times, location, and rules the app showed.</p>';
     (d.links || []).forEach(function(l){h += '<a class="btn" href="'+esc(l.url)+'">'+esc(l.name)+'</a>'});
-    h += '</section>';
+    h += '<h2>'+esc(refund.title || "Street-sweeping tickets")+'</h2><p>'+esc(refund.summary || "")+'</p>';
+    (refund.links || []).forEach(function(l){h += '<a class="btn alt" href="'+esc(l.url)+'">'+esc(l.name)+'</a>'});
+    h += '<h2>Check if my ticket may qualify</h2>';
+    h += '<p class="hint">Compare the date, time, and place on the ticket with the sweeping schedule and holiday rules in this app. The result says “may qualify, contest here” when those do not match. It is not a refund decision.</p>';
+    h += '<label for="tdate">Date and time on the ticket (Los Angeles time)</label><input id="tdate" type="datetime-local">';
+    h += '<label for="taddr">Address, if this is not the spot you just checked</label><input id="taddr" type="text" placeholder="201 3rd St" autocomplete="street-address">';
+    h += '<label for="tcitation">Citation number, optional</label><input id="tcitation" type="text" inputmode="text" maxlength="40" placeholder="Optional">';
+    h += '<button id="tcheck" type="button">Check if my ticket may qualify</button>';
+    h += '<div id="tresult"></div></section>';
     out.innerHTML = h;
+    document.getElementById("tcheck").addEventListener("click", runTicketCheck);
   }).catch(function(){say("Couldn’t load the links.")});
+}
+function runTicketCheck(){
+  var at = document.getElementById("tdate").value;
+  var box = document.getElementById("tresult");
+  if (!at) { if (box) box.innerHTML = '<p>Enter the date and time on the ticket.</p>'; return; }
+  var citation = document.getElementById("tcitation").value;
+  var addr = document.getElementById("taddr").value.trim();
+  function go(body){
+    body.at = at;
+    body.citation = citation;
+    if (box) box.innerHTML = '<p class="hint">Checking the sweeping schedule…</p>';
+    fetch("/api/ticket-check", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)})
+      .then(function(r){return r.json().then(function(d){return {ok:r.ok, d:d}})})
+      .then(function(res){
+        if (!box) return;
+        if (!res.ok) { box.innerHTML = '<p>'+esc(res.d.error || "Couldn’t check that ticket.")+'</p>'; return; }
+        var d = res.d;
+        var h = '<p><b>'+esc(d.headline)+'</b></p><p>'+esc(d.detail)+'</p>';
+        if (d.schedule) h += '<p class="hint">Schedule in this app: '+esc(d.schedule)+'</p>';
+        if (d.holiday) h += '<p class="hint">Holiday: '+esc(d.holiday)+'</p>';
+        (d.links || []).forEach(function(l){ h += '<a class="btn" href="'+esc(l.url)+'">'+esc(l.name)+'</a>'; });
+        var q = "lat="+encodeURIComponent(d.lat)+"&lng="+encodeURIComponent(d.lng)+"&at="+encodeURIComponent(d.at || at);
+        if (citation) q += "&citation="+encodeURIComponent(citation);
+        h += '<a class="btn alt" href="/ticket-check.txt?'+q+'">Export this check</a>';
+        h += '<p class="hint">'+esc(d.disclaimer || "")+'</p>';
+        box.innerHTML = h;
+      }).catch(function(){ if (box) box.innerHTML = '<p>Couldn’t reach the server. Try again in a moment.</p>'; });
+  }
+  if (addr) { go({address: addr}); return; }
+  if (spot && spot.lat != null) { go({lat: spot.lat, lng: spot.lng}); return; }
+  if (!navigator.geolocation) { if (box) box.innerHTML = '<p>Type the address on the ticket.</p>'; return; }
+  navigator.geolocation.getCurrentPosition(function(p){
+    go({lat: p.coords.latitude, lng: p.coords.longitude});
+  }, function(){ if (box) box.innerHTML = '<p>Location is off. Type the address on the ticket.</p>'; }, {enableHighAccuracy:true, timeout:15000});
+}
+function showPaySetup(){
+  say("Getting the pay shortcut address…");
+  var known = localStorage.getItem("la-device-token") || "";
+  fetch("/api/device", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({token: known})})
+    .then(function(r){if(!r.ok) throw 0; return r.json()})
+    .then(function(d){
+      localStorage.setItem("la-device-token", d.token);
+      var h = '<section class="box"><p class="eyebrow">Pay / extend</p><h2>From the car, with Siri</h2>';
+      h += '<p>A website cannot run on the CarPlay screen, and it cannot charge a card. This shortcut is the practical version. It uses the zone you last typed on Pay / extend, then opens a text to <strong>77447</strong> or opens ParkMobile.</p>';
+      h += '<p>iOS usually still asks you to tap Send. That tap is on the phone. Do not attach this shortcut to CarPlay disconnect — that would try to pay every time you park. Say “Hey Siri, pay the meter” when you want it. Siri can hear you while CarPlay is connected. The Park LA page itself still does not appear on the car screen.</p>';
+      h += '<label for="paytoken">Device token</label><input id="paytoken" class="code" readonly value="'+esc(d.token)+'">';
+      h += '<button id="copypaytoken" class="alt" type="button">Copy token</button>';
+      h += '<label for="payurl">Address the Shortcut calls</label><input id="payurl" class="code" readonly value="'+esc(d.carpay_url)+'">';
+      h += '<button id="copypayurl" class="alt" type="button">Copy address</button>';
+      h += '<ol>';
+      h += '<li>In Park LA, park, type the zone from the meter sticker, and tap <strong>Pay / extend</strong> once. That saves the zone for this phone.</li>';
+      h += '<li>Open <strong>Shortcuts</strong>. Tap <strong>+</strong> and name it <strong>Pay meter</strong>.</li>';
+      h += '<li>Add <strong>Get Contents of URL</strong>. Paste the address above. Method: <strong>POST</strong>. Header <strong>Content-Type</strong> = <strong>application/json</strong>.</li>';
+      h += '<li>Request Body: <strong>JSON</strong>. Add <strong>token</strong> (Text) and paste the token. Leave zone out unless you always use one zone. If you do, add <strong>zone</strong> (Text) with that number.</li>';
+      h += '<li>Add <strong>Get Dictionary from Input</strong>, then <strong>Get Dictionary Value</strong> for key <strong>open_url</strong>.</li>';
+      h += '<li>Add <strong>Open URLs</strong> and use that value. A zone opens Messages, prefilled to 77447. No zone opens ParkMobile.</li>';
+      h += '<li>Add <strong>Get Dictionary Value</strong> again, key <strong>message</strong>. Add <strong>Show Notification</strong>. Title: Pay meter. Body: the message.</li>';
+      h += '<li>Tap the shortcut’s settings and add it to Siri with the phrase <strong>Pay the meter</strong>.</li></ol>';
+      h += '<p class="hint">The free server sleeps. The first call after a long idle can take a minute. Run the shortcut once more if Shortcuts says it timed out.</p></section>';
+      out.innerHTML = h;
+      document.getElementById("copypaytoken").addEventListener("click", function(){copyText(d.token, this)});
+      document.getElementById("copypayurl").addEventListener("click", function(){copyText(d.carpay_url, this)});
+    }).catch(function(){say("Couldn’t reach the server. Try again in a moment.")});
 }
 var parkSamples = [];
 var parkWatch = null;
@@ -1030,6 +1223,8 @@ function askParked(lat, lng){
 }
 document.getElementById("watchpark").addEventListener("click", function(){ unlock(); startParkWatch(); });
 document.getElementById("autosetup").addEventListener("click", showAutoSetup);
+document.getElementById("paysetup").addEventListener("click", showPaySetup);
+document.getElementById("garageshome").addEventListener("click", showGaragesHome);
 document.getElementById("permits").addEventListener("click", showPermits);
 document.getElementById("holidays").addEventListener("click", showHolidays);
 document.getElementById("tickethelp").addEventListener("click", showTicketHelp);

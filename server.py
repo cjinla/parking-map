@@ -17,9 +17,11 @@ from urllib.parse import urlencode, urlparse, parse_qs
 from zoneinfo import ZoneInfo
 
 import alarms
+import buslanes
 import citylinks
 import parkdetect
 import signread
+import tickets
 from ingest import DB as DATA_DB
 from rules import (Rule, WEEKDAYS, address_side, answer, apply_curb_side, apply_sign, clock_label,
                    holiday_calendar, parse_days, permit_covers, rule_from_json, to_dict)
@@ -30,7 +32,9 @@ TZ = ZoneInfo("America/Los_Angeles")
 ROOT = os.path.dirname(os.path.abspath(__file__))
 COVERAGE = ("Uses LADOT meter locations, rates, and time limits; posted sweeping areas that include "
             "days and hours; major-street sweeping areas; and permit-district boundaries. "
-            "Meter hours, tow-away zones, and red curbs are not in those feeds.")
+            "Meter hours, tow-away zones, and red curbs are not in those feeds. "
+            "A mapped bus lane or DASH stop is a camera warning, not a change to the yes or no answer. "
+            "City-owned lots are listed so you can open a reservation search. This app does not sell parking.")
 DISCLAIMER = "Posted signs always override this app. Data may be out of date."
 SOURCES = [
     {"name": "LADOT metered parking inventory and policies", "url": "https://data.lacity.org/Transportation/LADOT-Metered-Parking-Inventory-Policies/s49e-q6j2"},
@@ -39,6 +43,11 @@ SOURCES = [
     {"name": "BSS major-street sweeping areas (ADAPT)", "url": "https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/arcgis/rest/services/ADAPT_AMRoutes/FeatureServer"},
     {"name": "LADOT preferential parking districts", "url": "https://data.lacity.org/dataset/LADOT_PPD/s3st-6nwi"},
     {"name": "LADOT holiday parking exemptions", "url": "https://ladotparking.org/parking-meters/parking-restrictions-holiday-parking/"},
+    {"name": buslanes.LANE_SOURCE_NAME, "url": buslanes.LANE_SOURCE_URL},
+    {"name": buslanes.STOP_SOURCE_NAME, "url": buslanes.STOP_SOURCE_URLS[0]},
+    {"name": "LADOT city-owned parking lots", "url": "https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/2"},
+    {"name": "LADOT ABLE bus lane cameras", "url": buslanes.ABLE_URL},
+    {"name": "Council file 24-1219-S1 (street-sweeping audit)", "url": citylinks.COUNCIL_SWEEP},
 ]
 FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -252,6 +261,52 @@ def _empty_spot(warnings):
     return {"rules": [], "address": None, "confidence": "none", "warnings": warnings,
             "distance_m": None, "meter_used": False, "space_id": None, "segment": None, "permit_district": None}
 
+def bus_at(lat, lng):
+    """Bus-lane / DASH-stop warning for this pin. Missing tables stay Unknown and do not raise."""
+    try:
+        db = sqlite3.connect(DB)
+    except sqlite3.Error:
+        return buslanes.unknown_result("Parking data could not be opened.")
+    try:
+        try:
+            lane_cov = db.execute("SELECT status, source, note FROM coverage WHERE kind='bus'").fetchone()
+            stop_cov = db.execute("SELECT status, source, note FROM coverage WHERE kind='stops'").fetchone()
+        except sqlite3.OperationalError:
+            return buslanes.unknown_result("Bus-lane map is not loaded.")
+        lanes = []
+        try:
+            fetched = db.execute(
+                "SELECT name, limits, operation, geom, source FROM buslanes "
+                "WHERE ? BETWEEN minlat AND maxlat AND ? BETWEEN minlng AND maxlng", (lat, lng)).fetchall()
+        except sqlite3.OperationalError:
+            fetched = []
+        for name, limits, operation, geom, source in fetched:
+            try:
+                parsed = json.loads(geom)
+            except (TypeError, ValueError):
+                continue
+            lanes.append({"name": name, "limits": limits, "operation": operation, "geom": parsed,
+                          "source": source or "", "buffer_m": 90 if (source or "").startswith("Approximate") else 40})
+        stops = []
+        box = 0.0006
+        try:
+            fetched = db.execute(
+                "SELECT name, route, lat, lng, source FROM busstops WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
+                (lat - box, lat + box, lng - box, lng + box)).fetchall()
+        except sqlite3.OperationalError:
+            fetched = []
+        for name, route, slat, slng, source in fetched:
+            stops.append({"name": name, "route": route, "lat": slat, "lng": slng, "source": source or ""})
+        return buslanes.assess(
+            lat, lng, lanes, stops,
+            lane_cov[0] if lane_cov else "missing",
+            stop_cov[0] if stop_cov else "missing",
+            (lane_cov[2] if lane_cov else "") or "",
+            (stop_cov[2] if stop_cov else "") or "")
+    finally:
+        db.close()
+
+
 def lookup(lat, lng, now, radius=40):
     s = find_spot(lat, lng, radius)
     return s["rules"], s["address"], s["confidence"], s["warnings"]
@@ -306,6 +361,9 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
         warnings.append("Your saved permit matches " + spot["permit_district"] + ", so that permit rule is not applied to you.")
     if side_note:
         warnings.append(side_note)
+    bus = bus_at(lat, lng)
+    if bus.get("alert") and bus.get("warning") and bus["warning"] not in warnings:
+        warnings.append(bus["warning"])
     reports = _report_view(alarms.active_reports(lat, lng, now), lat, lng)
     blocks = [r for r in reports if r["kind"] == "temp_no_parking" and r["distance_m"] <= 40]
     if blocks:
@@ -323,7 +381,8 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
         payment=citylinks.payment_options(spot.get("space_id"), lat=lat, lng=lng) if spot.get("meter_used") or lat else citylinks.payment_options(lat=lat, lng=lng),
         saved_permit=saved_permit, curb_side=(curb_side or "").strip().lower(),
         address_side=address_side(spot.get("address")),
-        block=block_spaces(spot.get("address"), lat, lng) if spot.get("meter_used") else [])
+        block=block_spaces(spot.get("address"), lat, lng) if spot.get("meter_used") else [],
+        bus=bus)
     if out.get("hours_known") is False:
         out["confidence"] = "low"
     return out
@@ -421,25 +480,36 @@ def _alarm_at(result, now):
         return datetime.fromisoformat(result["move_by"])
     return None
 
+BUS_ALERT = "Bus-lane camera: warnings by mail since November 2, 2026. $293 citations start January 2, 2027."
+
 def park(lat, lng, now, sign=None, has_permit=False, radius=40, sub_id=None, searched=None, device_token=None, settings=None, permits=None, curb_side=None):
     result = assemble(lat, lng, now, sign, has_permit, radius, searched, permits, curb_side)
+    if (result.get("bus") or {}).get("alert") and BUS_ALERT not in (result.get("reason") or ""):
+        result["reason"] = ((result.get("reason") or "Bus lane or bus stop").rstrip(".") + ". " + BUS_ALERT).strip()
     when = _alarm_at(result, now)
     snapshot = json.dumps({"rules": result.get("rules"), "warnings": result.get("warnings"),
-                           "headline": result.get("headline"), "checked_at": result.get("checked_at")})
+                           "headline": result.get("headline"), "checked_at": result.get("checked_at"),
+                           "bus": result.get("bus")})
     saved = alarms.save_park(lat, lng, result.get("address") or result.get("segment"), when,
                              result.get("reason"), result.get("headline"), sub_id, now, device_token, settings, snapshot)
+    if (result.get("bus") or {}).get("alert"):
+        saved["reminders"] = [alarms.add_now_reminder(saved["id"], now, "bus")] + list(saved["reminders"])
     result.update(saved)
     result["alarm_at"] = saved["alarm_at"]
     return result
 
-def parked_message(place, when, now):
+def parked_message(place, when, now, extra=""):
     """Confirmation line: 'Parked at X, move by Y'."""
     place = place or "this curb"
     if when is None:
-        return f"Parked at {place}. No move-by time is in the city data."
-    if when <= now + timedelta(minutes=1):
-        return f"Parked at {place}, move now"
-    return f"Parked at {place}, move by {clock_label(when)}"
+        text = f"Parked at {place}. No move-by time is in the city data."
+    elif when <= now + timedelta(minutes=1):
+        text = f"Parked at {place}, move now"
+    else:
+        text = f"Parked at {place}, move by {clock_label(when)}"
+    if extra:
+        text += " " + extra
+    return text
 
 # CarPlay and Bluetooth often both disconnect. A couple of minutes covers both
 # arrivals, including a GPS reading that has drifted from the first one.
@@ -455,14 +525,16 @@ def autopark(lat, lng, token, now, sender=None):
         created = datetime.fromisoformat(prev["created"])
         if abs(now - created) <= AUTOPARK_DEDUPE:
             when = datetime.fromisoformat(prev["move_by"]) if prev.get("move_by") else None
+            extra = "Bus-lane camera: $293 citations start January 2, 2027." if "Bus-lane camera" in (prev.get("reason") or "") else ""
             return {"ok": True, "duplicate": True, "id": prev["id"], "alarm_at": prev.get("move_by"),
                     "address": prev.get("address"), "reason": prev.get("reason"), "headline": prev.get("headline"),
                     "lat": prev["lat"], "lng": prev["lng"], "reminders": [],
-                    "message": parked_message(prev.get("address"), when, now), "push_sent": False}
+                    "message": parked_message(prev.get("address"), when, now, extra), "push_sent": False}
     result = park(lat, lng, now, sub_id=device.get("sub_id"), device_token=token, settings=device.get("settings"))
     when = datetime.fromisoformat(result["alarm_at"]) if result.get("alarm_at") else None
     place = result.get("address") or result.get("segment")
-    message = parked_message(place, when, now)
+    extra = "Bus-lane camera: $293 citations start January 2, 2027." if (result.get("bus") or {}).get("alert") else ""
+    message = parked_message(place, when, now, extra)
     payload = {"title": "Parked", "body": message, "tag": "autopark-" + result["id"], "url": "/?park=" + result["id"]}
     sent = alarms.push_to_sub(
         {"endpoint": device.get("endpoint"), "p256dh": device.get("p256dh"), "auth": device.get("auth")},
@@ -470,15 +542,24 @@ def autopark(lat, lng, token, now, sender=None):
     return {"ok": True, "duplicate": False, "id": result["id"], "alarm_at": result.get("alarm_at"),
             "address": place, "reason": result.get("reason"), "headline": result.get("headline"),
             "lat": lat, "lng": lng, "reminders": result.get("reminders") or [],
-            "message": message, "push_sent": bool(sent), "move_by_text": result.get("move_by_text")}
+            "message": message, "push_sent": bool(sent), "move_by_text": result.get("move_by_text"),
+            "bus": result.get("bus")}
 
-def api_autopark(body, authorization, now, sender=None):
-    """HTTP contract for POST /api/autopark. Returns (status, json)."""
+def device_token(body, authorization):
     bearer = ""
     if authorization and authorization.lower().startswith("bearer "):
         bearer = authorization.split(None, 1)[1].strip()
     body_token = str((body or {}).get("token") or "").strip()
-    token = bearer if alarms.get_device(bearer) else body_token if alarms.get_device(body_token) else ""
+    if alarms.get_device(bearer):
+        return bearer
+    if alarms.get_device(body_token):
+        return body_token
+    return ""
+
+
+def api_autopark(body, authorization, now, sender=None):
+    """HTTP contract for POST /api/autopark. Returns (status, json)."""
+    token = device_token(body, authorization)
     if not token:
         return 401, {"error": "Send a device token from Set up auto-park."}
     try:
@@ -488,6 +569,107 @@ def api_autopark(body, authorization, now, sender=None):
     if not (-90 <= lat <= 90 and -180 <= lng <= 180):
         return 400, {"error": "lat or lng is out of range"}
     return 200, autopark(lat, lng, token, now, sender)
+
+
+def api_carpay(body, authorization):
+    """Save a meter zone and return the text-to-pay link or ParkMobile."""
+    token = device_token(body, authorization)
+    if not token:
+        return 401, {"error": "Send a device token from Set up auto-park."}
+    if str((body or {}).get("zone") or "").strip():
+        try:
+            alarms.save_zone(token, body.get("zone"), (body or {}).get("park_id"))
+        except ValueError as e:
+            return 400, {"error": str(e)}
+    info = alarms.pay_zone(token)
+    return 200, citylinks.car_pay(info.get("zone"), info.get("lat"), info.get("lng"), info.get("park_id"))
+
+
+def _data_missing(warnings):
+    blob = " ".join(warnings or []).lower()
+    return "not loaded" in blob or "could not be opened" in blob
+
+
+def ticket_at(lat, lng, when, citation=""):
+    spot = find_spot(lat, lng, 75)
+    note = ""
+    if _data_missing(spot.get("warnings")):
+        note = "The city sweeping map is not loaded on the server."
+    return tickets.qualify(spot["rules"], when, address=spot.get("address") or "", citation=citation,
+                           lat=lat, lng=lng, data_note=note)
+
+
+def _aware(dt):
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=TZ)
+    return dt.astimezone(TZ)
+
+
+def _lot_kind(raw):
+    text = (raw or "").lower()
+    if "struct" in text or "garage" in text:
+        return "Garage"
+    if "surface" in text or "lot" in text:
+        return "Lot"
+    return raw or "Lot"
+
+
+def garages_nearby(lat, lng, start, end, radius=1600):
+    """City-owned lots near the pin, plus reservation links. Prices stay on the partner sites."""
+    start, end = _aware(start), _aware(end)
+    if end <= start:
+        end = start + timedelta(hours=2)
+    search = citylinks.reservation_links(lat, lng, start, end, "Los Angeles Parking")
+    quotes = citylinks.fetch_quotes(lat, lng, start, end)
+    note = "City-owned lots from LADOT’s list. SpotHero and ParkWhiz also show private garages. The price you pay is on their site, not here."
+    source = {"name": "LADOT City Owned Parking Lots", "url": "https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/2"}
+    empty = {"lots": [], "coverage": "missing", "search": search, "quotes": quotes, "note": note, "source": source,
+             "start": start.isoformat(), "end": end.isoformat()}
+    try:
+        db = sqlite3.connect(DB)
+    except sqlite3.Error:
+        empty["note"] = "The city lot list is not loaded. The links below still open a reservation search for this pin."
+        return empty
+    try:
+        try:
+            cov = db.execute("SELECT status, note FROM coverage WHERE kind='lots'").fetchone()
+        except sqlite3.OperationalError:
+            empty["note"] = "The city lot list is not loaded. The links below still open a reservation search for this pin."
+            return empty
+        status = cov[0] if cov else "missing"
+        box = radius / 111000
+        try:
+            rows = db.execute(
+                "SELECT id, name, address, kind, hours, spaces, hourly, daily, status, lat, lng FROM lots "
+                "WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
+                (lat - box, lat + box, lng - box, lng + box)).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+            status = "missing"
+    finally:
+        db.close()
+    lots = []
+    for row in rows:
+        meters = dist(lat, lng, row[9], row[10])
+        if meters > radius:
+            continue
+        label = row[1] or row[2] or "City lot"
+        lots.append({
+            "id": row[0], "name": label, "address": row[2] or "", "kind": _lot_kind(row[3]),
+            "hours": row[4] or "", "spaces": row[5] or "", "hourly": row[6] or "", "daily": row[7] or "",
+            "status": row[8] or "", "lat": row[9], "lng": row[10], "distance_m": int(round(meters)),
+            "city_price_note": "City list price, not a reservation price.",
+            "links": citylinks.reservation_links(row[9], row[10], start, end, label),
+        })
+    lots.sort(key=lambda item: item["distance_m"])
+    lots = lots[:8]
+    if status != "loaded":
+        note = "The city lot list is not loaded. The links below still open a reservation search for this pin. " + note
+    elif not lots:
+        note = "No city-owned lot in the list within about a mile. These links still search garages for this pin. " + note
+    return {"lots": lots, "coverage": status, "search": search, "quotes": quotes, "note": note, "source": source,
+            "start": start.isoformat(), "end": end.isoformat()}
+
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -519,6 +701,19 @@ class H(BaseHTTPRequestHandler):
             except (KeyError, ValueError):
                 return self.reply(400, {"error": "give lat and lng"})
             return self.reply(200, {"spots": legal_nearby(lat, lng, self.when(q.get("at")))})
+        if path == "/garages":
+            try:
+                lat, lng = float(q["lat"]), float(q["lng"])
+            except (KeyError, ValueError):
+                return self.reply(400, {"error": "give lat and lng"})
+            try:
+                start = self.when(q.get("start"))
+                end = self.when(q.get("end")) if q.get("end") else start + timedelta(hours=2)
+            except ValueError as e:
+                return self.reply(400, {"error": str(e)})
+            return self.reply(200, garages_nearby(lat, lng, start, end))
+        if path in ("/ticket-check", "/ticket-check.txt"):
+            return self.ticket_http(q, path.endswith(".txt"))
         if path == "/pay":
             try:
                 lat = float(q["lat"]) if q.get("lat") else None
@@ -527,7 +722,8 @@ class H(BaseHTTPRequestHandler):
                 lat = lng = None
             return self.reply(200, citylinks.payment_options(q.get("space"), q.get("zone"), lat, lng))
         if path == "/help":
-            return self.reply(200, {"links": citylinks.help_links()})
+            refund = citylinks.sweeping_refund_copy()
+            return self.reply(200, {"links": citylinks.help_links(), "sweeping_refund": refund})
         if path == "/push/public-key":
             return self.reply(200, {"publicKey": os.environ.get("VAPID_PUBLIC_KEY", ""), "configured": alarms.push_configured()})
         if path == "/api/device/latest":
@@ -579,6 +775,11 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/autopark":
             code, payload = api_autopark(body, self.headers.get("Authorization"), self.when(body.get("at")))
             return self.reply(code, payload)
+        if path == "/api/carpay":
+            code, payload = api_carpay(body, self.headers.get("Authorization"))
+            return self.reply(code, payload)
+        if path == "/api/ticket-check":
+            return self.ticket_body(body)
         if path == "/api/device":
             return self.device_http(body)
         if path == "/api/sign":
@@ -652,8 +853,10 @@ class H(BaseHTTPRequestHandler):
             sub_id = None
             if body.get("subscription"):
                 sub_id = alarms.upsert_sub(body["subscription"])
+            token = str(body.get("token") or "")
+            device = token if alarms.get_device(token) else None
             out = park(lat, lng, now, sign=body.get("sign"), has_permit=bool(body.get("has_permit")),
-                       radius=radius, sub_id=sub_id, searched=searched, settings=body.get("settings"),
+                       radius=radius, sub_id=sub_id, searched=searched, device_token=device, settings=body.get("settings"),
                        permits=body.get("permits"), curb_side=body.get("side"))
             if body.get("scan_id"):
                 out["photos_saved"] = signread.attach_scan(str(body["scan_id"])[:64], out["id"])
@@ -687,7 +890,7 @@ class H(BaseHTTPRequestHandler):
             return self.reply(400, {"error": str(e)})
         base = self.public_base()
         self.reply(200, {"token": token, "autopark_url": base + "/api/autopark", "open_url": base + "/autopark",
-                         "push_configured": alarms.push_configured()})
+                         "carpay_url": base + "/api/carpay", "push_configured": alarms.push_configured()})
 
     def latest_park(self):
         auth = self.headers.get("Authorization") or ""
@@ -771,6 +974,44 @@ class H(BaseHTTPRequestHandler):
         except ValueError as e:
             return self.reply(400, {"error": str(e)})
         return self.reply(200, out) if out else self.reply(404, {"error": "That report has expired."})
+
+    def ticket_http(self, q, as_text):
+        if not q.get("at"):
+            return self.reply(400, {"error": "Enter the date and time on the ticket."})
+        try:
+            lat, lng, searched, _radius = self.locate(q)
+            when = self.when(q.get("at"))
+        except LookupError as e:
+            return self.reply(400, {"error": str(e)})
+        except ValueError as e:
+            return self.reply(400, {"error": str(e)})
+        out = ticket_at(lat, lng, when, q.get("citation") or "")
+        if searched:
+            out["searched"] = searched
+        if not as_text:
+            return self.reply(200, out)
+        data = out["evidence"].encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Disposition", "attachment; filename=sweeping-ticket-check.txt")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def ticket_body(self, body):
+        if not body.get("at"):
+            return self.reply(400, {"error": "Enter the date and time on the ticket."})
+        try:
+            lat, lng, searched, _radius = self.locate(body)
+            when = self.when(body.get("at"))
+        except LookupError as e:
+            return self.reply(400, {"error": str(e)})
+        except ValueError as e:
+            return self.reply(400, {"error": str(e)})
+        out = ticket_at(lat, lng, when, body.get("citation") or "")
+        if searched:
+            out["searched"] = searched
+        return self.reply(200, out)
 
     def paid_body(self, park_id, body):
         raw = body.get("paid_until")

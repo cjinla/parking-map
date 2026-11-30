@@ -83,7 +83,7 @@ Environment variables, set in the Render dashboard, never committed:
 
 ## Pay, nearby spots, and the walk back
 
-On a metered session, **Pay the meter** lists LADOT’s payment page, ParkMobile’s Los Angeles page, and — once you type the zone from the meter sticker — a text to **77447**. The city meter feed has a space id, not that zone number. After you pay, set **Paid until** and the alarms move to that time. If street sweeping or a tow-away window is sooner, the earlier deadline stays.
+On a parked session, **Pay / extend** lists LADOT’s payment page, ParkMobile’s Los Angeles page, and — once you type the zone from the meter sticker — a text to **77447**. The city meter feed has a space id, not that zone number. After you pay, set **Paid until** with the wheels and the alarms move to that time. If street sweeping or a tow-away window is sooner, the earlier deadline stays.
 
 **Find a legal spot nearby** lists curb segments within about 350 m that the city data says are legal right now, nearest first, with how long you can stay. A simple map of dots sits above the list. **Walk there** and the parked screen’s **Directions** open Apple Maps walking directions to the pin saved with the session.
 
@@ -103,7 +103,40 @@ Street sweeping sends a louder push 5 minutes before the sweeper, and a siren wh
 
 **Which side did you park on?** keeps odd, even, left, or right. Odd and even sweeping windows in the city data are filtered to that side. Many areas, including downtown DT 2, do not name a side, and the app says so.
 
-**This block** lists the meter spaces on the same block face. The parked screen has hour and minute wheels, like adding time on a meter. **Pay the meter** opens LADOT’s text-to-pay with the zone you typed, ParkMobile’s search, and SpotHero for lots and garages. This app does not charge a card.
+**This block** lists the meter spaces on the same block face. The parked screen has hour and minute wheels, like adding time on a meter. **Pay / extend** is the large button on the parked screen. Type the zone from the meter sticker once. The button saves it and opens a text to **77447** with that zone filled in, plus ParkMobile. The hour and minute wheels still move the alarm when you have added time. This app does not charge a card.
+
+**Garages nearby** lists city-owned lots and garages from LADOT’s public lot list, nearest first, with the hours and the price printed in that list. That city price is not a reservation price. Each row opens SpotHero and ParkWhiz for that garage and the time you pick, so the price you would pay is on their site. PayByPhone has no public map link that takes a pin and a time without an API key, so that button opens PayByPhone for you to search. Nothing is scraped and no card is charged. A live quote inside this app stays off unless `GARAGE_QUOTE_API_KEY` and `GARAGE_QUOTE_API_URL` are both set on the server.
+
+## Pay or extend from the car
+
+CarPlay cannot show this website, and a website cannot take the parking payment on the car’s screen. Siri can run a shortcut while the phone is on CarPlay. The shortcut does not pay by itself when CarPlay disconnects. Use it when you want to pay or add time.
+
+Build a second shortcut named Pay meter. It uses the same token as auto-park. In the app, tap **Set up pay shortcut** for the address. The steps:
+
+1. Park once in the app, type the zone, and tap **Pay / extend**. That stores the zone for this phone.
+2. In Shortcuts, tap **+** and name it **Pay meter**.
+3. Add **Get Contents of URL**. URL: the pay address from the app (`https://la-parking-yvn1.onrender.com/api/carpay` on the live site). Method: **POST**. Header: `Content-Type` = `application/json`.
+4. Request Body: **JSON**. `token` (Text): paste the token. Add `zone` only if you always park in one zone.
+5. Add **Get Dictionary from Input**, then **Get Dictionary Value** for key `open_url`.
+6. Add **Open URLs** with that value. A saved zone opens Messages, already addressed to 77447 with the zone in the body. No zone opens ParkMobile.
+7. Add **Get Dictionary Value** for key `message`, then **Show Notification**.
+8. Add the shortcut to Siri with the phrase **Pay the meter**.
+
+iOS usually still asks you to tap Send. That tap is on the phone. The Park LA page does not appear on the CarPlay display. Do not attach this shortcut to the CarPlay-disconnect automation. That automation is only for starting the parking timer.
+
+## Bus lane cameras
+
+LADOT’s ABLE program puts cameras on DASH buses. They record cars stopped in a bus lane or a bus stop. Warning notices by mail started November 2, 2026. Citations are **$293** and start **January 2, 2027**. The program page is [ABLE](https://www.ladottransit.com/news/able-automated-bus-lane-enforcement/).
+
+When the curb check is on a mapped bus-priority lane (about 40 m) or next to a mapped DASH stop (about 30 m), the answer screen shows a red **Bus lane camera** warning. The yes / no answer does not change, because a peak-hour lane is not a ban all day and the GPS can be a few meters off. Read the red paint and the sign. If you tap **I parked here**, the same warning is stored with the session, the “Parked at …” line includes it, and a **Bus lane camera** alert is sent with the other parked alerts.
+
+If the city bus-lane layer did not load, the app uses a short list of named corridors (Alvarado, Grand, Olive, 5th, 6th, Figueroa, Aliso, Sepulveda) and says the line is approximate. Anywhere that list does not cover is **Unknown**, not a clearance. A loaded map with nothing nearby says no mapped lane or DASH stop was found. That is still not a promise: a Metro stop or a sign can ban the curb.
+
+## Street-sweeping ticket refunds
+
+LADOT has said it is auditing street-sweeping citations and will reimburse paid citations it decides were issued in error. The City Council asked for that review in [council file 24-1219-S1](https://lms.lacity.gov/files/24-1219-S1). **Ticket or tow** explains this and links to LADOT’s contest page, the citation payment page, and the council file.
+
+**Check if my ticket may qualify** asks for the date and time on the ticket, and the place (the spot you just checked, your location, or an address). It compares that moment to the sweeping schedule and the holiday rules already in the app. When the schedule does not cover that time, or sweeping is off for a holiday, the screen says **may qualify, contest here**. When the schedule shows sweeping then, it says so and still points you at the contest page. It never says the ticket will be refunded. **Export this check** downloads the place, time, schedule, and those links.
 
 ## What the check returns
 
@@ -125,12 +158,24 @@ Wired to live city files (refreshed when Render builds, via `ingest.py`):
 | [BSS ADAPT major-street sweeping areas](https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/arcgis/rest/services/ADAPT_AMRoutes/FeatureServer) | Polygons, a day field (`Tu`, `Th,F`, …), boundaries text. Usually no hours. | If you are inside an area and no posted time was found, the app names the days. It does not invent a clock time. |
 | [LADOT preferential parking districts](https://data.lacity.org/dataset/LADOT_PPD/s3st-6nwi) | District polygon and name. No hours. | A warning, not a ban. Many districts still allow a short stay without a permit. |
 | [LADOT holiday exemptions](https://ladotparking.org/parking-meters/parking-restrictions-holiday-parking/) | Which holidays suspend which rules. | See below. |
+| [NavigateLA Bus Priority Lanes (Existing)](https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/158) | Centerlines of installed bus-priority lanes, with limits and the hours the city printed (`WB 7:00 AM - 7:00 PM Weekdays`, `At All Times`, and so on). | A warning within about 40 m. Not a yes/no. If this layer does not download, a short labeled list of those corridors is used and everywhere else is Unknown. |
+| [Downtown DASH stops](https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/13) and [Community DASH stops](https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/164) | Stop name, route, and a point. | A warning within about 30 m. ABLE’s first cameras ride DASH buses. Other agencies’ stops are not in these two layers. |
+| [LADOT City Owned Parking Lots](https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/2) | Lot name, address, surface lot or structure, hours, spaces, and the city’s listed hourly and daily price. | **Garages nearby**. The listed price is the city’s list, not a SpotHero or ParkWhiz quote. |
 
 Meter rows do **not** include operating hours. The feed’s own description mentions hours, but the published columns are space, block, meter type, rate type, rate range, time limit, and coordinates. When hours are missing, the app says so and still offers a cautious “if the meter is running, the time limit ends at …” deadline. It does not pretend every meter runs 8 AM to 8 PM.
 
 Sweeping areas are blocks or corridors, not a curb side. The app says to check the sign.
 
 E 7th St & Gladys Ave (Census match 34.038684, -118.243886, ZIP 90021) is inside three posted areas: DT 2, Monday–Friday 1:00–4:00 AM, Central Ave to Figueroa St / 5th St to 9th St; and Skid Row on Wednesday and Friday, same 1:00–4:00 AM, San Pedro St to Central Ave / 3rd St to 7th St. The nearest meter in the inventory is about 186 m away at 801 Agatha St (2-hour limit, $1.00–$2.50, rate changes by time of day). That limit is not applied at the intersection. No open dataset has a tow-away segment or a red-curb segment for this corner.
+
+If the bus-lane download fails, the fallback corridors are Alvarado St (Temple to 7th), Sepulveda Bl (Weddington to Rayen), Grand Av, Olive St, Aliso St, 5th St, 6th St, and Figueroa St (23rd to Wilshire), using the hours published on that NavigateLA layer and a straight line between the limits. The screen says the line is approximate.
+
+Garage quotes from a partner API are optional and off. Set both of these in the Render dashboard if you have a key. Leave them empty and the app only opens the reservation sites.
+
+- `GARAGE_QUOTE_API_KEY`
+- `GARAGE_QUOTE_API_URL` — for ParkWhiz quotes, `https://api.parkwhiz.com/v4/quotes/`. Any other URL is called with `lat`, `lng`, `start`, and `end`, and `Authorization: Bearer`. The key is not written into the page.
+
+`render.yaml` lists both with `sync: false`. The build and start commands are unchanged.
 
 ### Holidays
 
@@ -156,6 +201,9 @@ These are placeholders. The screen says they are missing and the sign form is ho
 - **Which side of the street**, and residential sweeping block by block. Posted routes describe an area in words (“Adams Blvd to Jefferson Blvd”), not a line you can match to a GPS point.
 - **“Holidays Enforced”** and the exact permit hours. Those are on the sign.
 - **Real-time meter occupancy.** Not used. This app answers the rule, not whether the space is empty.
+- **Every bus stop in the county.** The warning uses DASH stops plus the city’s bus-priority lanes. A Metro stop that is not a DASH stop can still be illegal to block. The screen says so when the map does not show one.
+- **A reservation price inside this app.** SpotHero, ParkWhiz, and PayByPhone show that price. PayByPhone’s search needs their app or an API key. This app does not scrape them and does not charge a card.
+- **Paying from the CarPlay screen.** Not possible for a website. The Pay meter shortcut is Siri plus a prefilled text, and iOS can still ask you to tap Send.
 
 ## Alarms
 
@@ -187,6 +235,6 @@ Put the three lines in the Render service environment:
 
 ## Rules the evaluator already covers
 
-Weekdays are Monday = 0. A rule with `start > end` runs past midnight. `no` beats `permit` beats `limit` when they overlap. A time limit stops when its own hours end, and the next deadline can be sweeping or a tow window. Tests in `test_backend.py` cover those cases plus sweeping weekdays, holiday observation (including a Saturday holiday’s Friday), Cesar Chavez, the day after Thanksgiving, a red curb that stays in force on July 4, sign entry, and the 15 / 5 / 0 reminders.
+Weekdays are Monday = 0. A rule with `start > end` runs past midnight. `no` beats `permit` beats `limit` when they overlap. A time limit stops when its own hours end, and the next deadline can be sweeping or a tow window. Tests in `test_backend.py` cover those cases plus sweeping weekdays, holiday observation (including a Saturday holiday’s Friday), Cesar Chavez, the day after Thanksgiving, a red curb that stays in force on July 4, sign entry, the 15 / 5 / 0 reminders, a bus-lane warning that does not flip the answer to No, an Unknown bus lane when the map is missing, a sweeping ticket that may qualify on a holiday or outside the posted hours, a ticket the schedule does not contradict, garage reservation links, and the 77447 pay shortcut.
 
 Posted signs always override this app. Data may be out of date.

@@ -19,3 +19,8 @@ services:
       # Optional SIGN_VISION_MODEL (default gpt-4o-mini) and SIGN_VISION_URL are read from the environment too.
       - key: SIGN_VISION_API_KEY
         sync: false
+      # Optional garage quotes. Off unless both are set. Deep links work without them.
+      - key: GARAGE_QUOTE_API_KEY
+        sync: false
+      - key: GARAGE_QUOTE_API_URL
+        sync: false
