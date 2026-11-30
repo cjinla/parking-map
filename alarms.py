@@ -56,9 +56,13 @@ def connect():
         conn.execute("ALTER TABLE parks ADD COLUMN snooze_until TEXT")
     if "snapshot" not in cols:
         conn.execute("ALTER TABLE parks ADD COLUMN snapshot TEXT")
+    if "zone" not in cols:
+        conn.execute("ALTER TABLE parks ADD COLUMN zone TEXT")
     dcols = {row[1] for row in conn.execute("PRAGMA table_info(devices)")}
     if "settings" not in dcols:
         conn.execute("ALTER TABLE devices ADD COLUMN settings TEXT")
+    if "zone" not in dcols:
+        conn.execute("ALTER TABLE devices ADD COLUMN zone TEXT")
     return conn
 
 
@@ -261,12 +265,12 @@ def get_device(token):
         return None
     conn = connect()
     row = conn.execute("""
-        SELECT devices.token, devices.sub_id, devices.settings, subs.endpoint, subs.p256dh, subs.auth
+        SELECT devices.token, devices.sub_id, devices.settings, subs.endpoint, subs.p256dh, subs.auth, devices.zone
         FROM devices LEFT JOIN subs ON subs.id = devices.sub_id WHERE devices.token=?""", (token,)).fetchone()
     if not row:
         return None
     return {"token": row[0], "sub_id": row[1], "settings": clean_settings(row[2]) if row[2] else None,
-            "endpoint": row[3], "p256dh": row[4], "auth": row[5]}
+            "endpoint": row[3], "p256dh": row[4], "auth": row[5], "zone": row[6]}
 
 
 def latest_device_park(token):
@@ -274,12 +278,71 @@ def latest_device_park(token):
         return None
     conn = connect()
     row = conn.execute("""
-        SELECT id, lat, lng, address, move_by, reason, headline, cancelled, created
+        SELECT id, lat, lng, address, move_by, reason, headline, cancelled, created, zone
         FROM parks WHERE device_token=? AND cancelled=0 ORDER BY created DESC LIMIT 1""", (token,)).fetchone()
     if not row:
         return None
-    keys = ("id", "lat", "lng", "address", "move_by", "reason", "headline", "cancelled", "created")
+    keys = ("id", "lat", "lng", "address", "move_by", "reason", "headline", "cancelled", "created", "zone")
     return dict(zip(keys, row))
+
+
+def clean_zone(zone):
+    digits = "".join(ch for ch in str(zone or "") if ch.isdigit())
+    if not digits:
+        return None
+    if not 2 <= len(digits) <= 12:
+        raise ValueError("Type the zone number from the meter sticker.")
+    return digits
+
+
+def save_zone(token, zone, park_id=None):
+    """Remember the pay-by-phone zone for this phone, and for one parked session when given."""
+    if not valid_token(token) or not get_device(token):
+        raise PermissionError("unknown token")
+    digits = clean_zone(zone)
+    if not digits:
+        raise ValueError("Type the zone number from the meter sticker.")
+    with LOCK:
+        conn = connect()
+        conn.execute("UPDATE devices SET zone=? WHERE token=?", (digits, token))
+        if park_id:
+            conn.execute("UPDATE parks SET zone=? WHERE id=?", (digits, str(park_id)[:64]))
+        else:
+            row = conn.execute(
+                "SELECT id FROM parks WHERE device_token=? AND cancelled=0 ORDER BY created DESC LIMIT 1",
+                (token,)).fetchone()
+            if row:
+                conn.execute("UPDATE parks SET zone=? WHERE id=?", (digits, row[0]))
+        conn.commit()
+    return digits
+
+
+def pay_zone(token):
+    """Zone saved on the latest parked session, otherwise the last zone typed on this phone."""
+    if not valid_token(token):
+        return {"zone": None, "park_id": None, "lat": None, "lng": None}
+    conn = connect()
+    device = conn.execute("SELECT zone FROM devices WHERE token=?", (token,)).fetchone()
+    park = conn.execute(
+        "SELECT id, zone, lat, lng FROM parks WHERE device_token=? AND cancelled=0 ORDER BY created DESC LIMIT 1",
+        (token,)).fetchone()
+    zone = None
+    if park and park[1]:
+        zone = park[1]
+    elif device and device[0]:
+        zone = device[0]
+    return {"zone": zone, "park_id": park[0] if park else None,
+            "lat": park[2] if park else None, "lng": park[3] if park else None}
+
+
+def add_now_reminder(park_id, now, kind):
+    """One alert that is due immediately. Used for the bus-lane warning."""
+    with LOCK:
+        conn = connect()
+        conn.execute("INSERT INTO reminders(park_id, fire_at, kind, sent) VALUES(?,?,?,0)",
+                     (park_id, now.isoformat(), kind))
+        conn.commit()
+    return {"at": now.isoformat(), "kind": kind, "minutes_before": None, "level": "final"}
 
 
 def push_to_sub(sub, payload, sender=None):
@@ -490,6 +553,13 @@ def alert_content(kind, address, reason, pid):
             "title": title, "body": body, "tag": f"park-{pid}-sweep5-{int(time.time())}",
             "url": "/?park=" + pid, "level": "loud", "requireInteraction": True, "urgent": True,
             "renotify": True, "vibrate": [600, 200, 600, 200, 800],
+        }
+    if kind == "bus":
+        title, body = "Bus lane camera", why
+        return {
+            "title": title, "body": body, "tag": f"park-{pid}-bus-{int(time.time())}",
+            "url": "/?park=" + pid, "level": "final", "requireInteraction": True, "urgent": True,
+            "renotify": True, "vibrate": [400, 150, 400, 150, 700],
         }
     if kind == "night":
         title, body = "Tomorrow: move the car", f"{why} {place}."

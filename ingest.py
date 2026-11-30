@@ -3,6 +3,7 @@ Run:  python ingest.py        (needs internet; re-run nightly)
 Field names in the city's datasets change, so every parser below is tolerant
 and anything it cannot read becomes a low-confidence rule instead of a crash."""
 import json, re, sqlite3, urllib.error, urllib.request
+import buslanes
 DB = "parking.db"
 METERS = "https://data.lacity.org/resource/s49e-q6j2.json?$limit=50000"
 SWEEP = ("https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/ArcGIS/rest/services/"
@@ -27,9 +28,17 @@ POSTED_SWEEP = ("https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/ArcGIS/rest/servi
 POSTED_SWEEP_FIELDS = "Route,Posted_Time,Boundaries,Posted_Day,Day_Short,Route_Type,Day"
 
 def esri_to_geo(f):
-    """This service only speaks Esri JSON (rings), so convert it to a GeoJSON-style feature."""
-    rings = (f.get("geometry") or {}).get("rings")
-    geom = {"type": "MultiPolygon", "coordinates": [[r] for r in rings]} if rings else None
+    """Esri JSON (rings, paths, or a point) to a GeoJSON-style feature."""
+    g = f.get("geometry") or {}
+    rings, paths = g.get("rings"), g.get("paths")
+    if rings:
+        geom = {"type": "MultiPolygon", "coordinates": [[r] for r in rings]}
+    elif paths:
+        geom = {"type": "LineString", "coordinates": paths[0]} if len(paths) == 1 else {"type": "MultiLineString", "coordinates": paths}
+    elif "x" in g and "y" in g:
+        geom = {"type": "Point", "coordinates": [g["x"], g["y"]]}
+    else:
+        geom = None
     return {"properties": f.get("attributes") or {}, "geometry": geom}
 
 def arcgis_features(layer_url, fields="*"):
@@ -228,8 +237,168 @@ def load():
             p += 1
     except Exception as e:
         print("Warning: permit districts not loaded:", e)
+    lanes, stops, lots = load_bus_and_lots(db)
     db.commit()
-    print(f"Loaded {n} meters, {s} sweeping routes and {p} permit districts into {DB}")
+    print(f"Loaded {n} meters, {s} sweeping routes, {p} permit districts, {lanes} bus lanes, {stops} DASH stops, and {lots} city lots into {DB}")
+
+
+BUS_LANES = "https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/158"
+BUS_LANE_FIELDS = "Proj_Name,Limits,Stat,City,Direction,Operation_Time,Length_Miles"
+DASH_DOWNTOWN = "https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/13"
+DASH_COMMUNITY = "https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/164"
+DASH_FIELDS = "StopID,StopName,RouteName,RouteNameShort"
+CITY_LOTS = "https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/2"
+LOT_FIELDS = "FacilityID,LotName,Address,Type,Hours,HourlyCost,DailyCost,Spaces,Status,Lat,Lon"
+
+
+def _wgs(lng, lat):
+    try:
+        lng, lat = float(lng), float(lat)
+    except (TypeError, ValueError):
+        return None
+    if abs(lat) <= 90 and abs(lng) <= 180:
+        return lat, lng
+    return None
+
+
+def _prop(props, *names):
+    for name in names:
+        if props.get(name) not in (None, ""):
+            return props.get(name)
+    lowered = {str(k).lower(): v for k, v in props.items()}
+    for name in names:
+        if lowered.get(name.lower()) not in (None, ""):
+            return lowered.get(name.lower())
+    return ""
+
+
+def _lane_active(stat):
+    text = str(stat or "").strip().lower()
+    if not text:
+        return True
+    return not any(word in text for word in ("propos", "future", "design", "concept"))
+
+
+def _bbox(coords, pad):
+    pts = list(flat(coords))
+    return (min(p[1] for p in pts) - pad, max(p[1] for p in pts) + pad,
+            min(p[0] for p in pts) - pad, max(p[0] for p in pts) + pad)
+
+
+def load_bus_and_lots(db):
+    """City bus lanes, DASH stops, and city-owned lots. A failed download does not undo the rest."""
+    db.executescript("""
+      DROP TABLE IF EXISTS buslanes; DROP TABLE IF EXISTS busstops; DROP TABLE IF EXISTS lots; DROP TABLE IF EXISTS coverage;
+      CREATE TABLE buslanes(id INTEGER, name TEXT, limits TEXT, operation TEXT, geom TEXT,
+        minlat REAL, maxlat REAL, minlng REAL, maxlng REAL, source TEXT);
+      CREATE TABLE busstops(id TEXT, name TEXT, route TEXT, lat REAL, lng REAL, source TEXT);
+      CREATE INDEX busstops_ll ON busstops(lat, lng);
+      CREATE TABLE lots(id TEXT, name TEXT, address TEXT, kind TEXT, hours TEXT, spaces TEXT,
+        hourly TEXT, daily TEXT, status TEXT, lat REAL, lng REAL, source TEXT);
+      CREATE INDEX lots_ll ON lots(lat, lng);
+      CREATE TABLE coverage(kind TEXT PRIMARY KEY, status TEXT, source TEXT, note TEXT);
+    """)
+    lane_feats = arcgis_features(BUS_LANES, BUS_LANE_FIELDS)
+    lane_n = 0
+    if lane_feats:
+        for i, feat in enumerate(lane_feats):
+            props = feat.get("properties") or {}
+            if not _lane_active(_prop(props, "Stat")):
+                continue
+            geom = feat.get("geometry") or {}
+            if geom.get("type") not in ("LineString", "MultiLineString"):
+                continue
+            try:
+                box = _bbox(geom["coordinates"], 0.0012)
+            except (ValueError, TypeError):
+                continue
+            db.execute("INSERT INTO buslanes VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                i, str(_prop(props, "Proj_Name"))[:120], str(_prop(props, "Limits"))[:200],
+                str(_prop(props, "Operation_Time"))[:300], json.dumps(geom),
+                box[0], box[1], box[2], box[3], buslanes.LANE_SOURCE_NAME))
+            lane_n += 1
+    if lane_n:
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", (
+            "bus", "loaded", buslanes.LANE_SOURCE_NAME,
+            f"{lane_n} lines from {buslanes.LANE_SOURCE_URL}"))
+        print(f"Bus priority lanes: {lane_n}", flush=True)
+    else:
+        for i, lane in enumerate(buslanes.fallback_lanes()):
+            box = _bbox(lane["geom"]["coordinates"], 0.0015)
+            db.execute("INSERT INTO buslanes VALUES(?,?,?,?,?,?,?,?,?,?)", (
+                i, lane["name"], lane["limits"], lane["operation"], json.dumps(lane["geom"]),
+                box[0], box[1], box[2], box[3], lane["source"]))
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", (
+            "bus", "fallback", "Approximate bus-priority corridors", buslanes.FALLBACK_SOURCE))
+        print("Warning: bus-lane layer empty. Using the approximate corridor list.", flush=True)
+    stop_sets = [("Downtown DASH Stops", arcgis_features(DASH_DOWNTOWN, DASH_FIELDS)),
+                 ("Community DASH Stops", arcgis_features(DASH_COMMUNITY, DASH_FIELDS))]
+    loaded_sets = [name for name, feats in stop_sets if feats]
+    seen, stop_n = {}, 0
+    for _name, feats in stop_sets:
+        for feat in feats:
+            geom = feat.get("geometry") or {}
+            if geom.get("type") != "Point":
+                continue
+            coords = list(geom.get("coordinates") or [])[:2]
+            if len(coords) < 2:
+                continue
+            pair = _wgs(*coords)
+            if not pair:
+                continue
+            lat, lng = pair
+            props = feat.get("properties") or {}
+            name = str(_prop(props, "StopName") or "DASH stop").strip()[:180]
+            route = str(_prop(props, "RouteName") or _prop(props, "RouteNameShort") or "").strip()
+            key = (round(lat, 5), round(lng, 5), name.lower())
+            slot = seen.get(key)
+            if slot is None:
+                seen[key] = {"name": name, "routes": [route] if route else [], "lat": lat, "lng": lng}
+            elif route and route not in slot["routes"]:
+                slot["routes"].append(route)
+    for slot in seen.values():
+        route = ", ".join(slot["routes"])[:180]
+        db.execute("INSERT INTO busstops VALUES(?,?,?,?,?,?)", (
+            str(stop_n), slot["name"], route, slot["lat"], slot["lng"], buslanes.STOP_SOURCE_NAME))
+        stop_n += 1
+    if stop_n:
+        note = "Loaded " + " and ".join(loaded_sets) + ". " + " ".join(buslanes.STOP_SOURCE_URLS)
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", ("stops", "loaded", buslanes.STOP_SOURCE_NAME, note))
+        print(f"DASH stops: {stop_n}", flush=True)
+    else:
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", (
+            "stops", "missing", buslanes.STOP_SOURCE_NAME, "DASH stop layers did not load."))
+        print("Warning: DASH stops not loaded", flush=True)
+    lot_n = 0
+    lot_source = "LADOT City Owned Parking Lots"
+    for feat in arcgis_features(CITY_LOTS, LOT_FIELDS):
+        props = feat.get("properties") or {}
+        geom = feat.get("geometry") or {}
+        pair = None
+        if geom.get("type") == "Point":
+            pair = _wgs(*geom.get("coordinates", [None, None])[:2])
+        if not pair:
+            pair = _wgs(_prop(props, "Lon"), _prop(props, "Lat"))
+        if not pair:
+            continue
+        lat, lng = pair
+        db.execute("INSERT INTO lots VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
+            str(_prop(props, "FacilityID") or lot_n)[:40],
+            str(_prop(props, "LotName") or _prop(props, "Address") or "City lot")[:160],
+            str(_prop(props, "Address"))[:160], str(_prop(props, "Type"))[:80],
+            str(_prop(props, "Hours"))[:160], str(_prop(props, "Spaces"))[:40],
+            str(_prop(props, "HourlyCost"))[:80], str(_prop(props, "DailyCost"))[:80],
+            str(_prop(props, "Status"))[:40], lat, lng, lot_source))
+        lot_n += 1
+    if lot_n:
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", (
+            "lots", "loaded", lot_source, f"{lot_n} facilities from {CITY_LOTS}"))
+        print(f"City-owned lots: {lot_n}", flush=True)
+    else:
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", (
+            "lots", "missing", lot_source, "City-owned lot list did not load."))
+        print("Warning: city lots not loaded", flush=True)
+    return lane_n, stop_n, lot_n
 
 if __name__ == "__main__":
     load()

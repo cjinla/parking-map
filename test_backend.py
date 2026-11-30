@@ -507,11 +507,168 @@ assert any("spothero.com" in item["url"] for item in pay["links"])
 assert any("parkmobile.io/search" in item["url"] for item in pay["links"])
 assert "merchant account" in pay["integration"]
 
+# Bus-lane cameras, sweeping-ticket check, garage links, and in-car pay.
+import buslanes
+import tickets
+line = ingest.esri_to_geo({"attributes": {"Proj_Name": "5th St"}, "geometry": {"paths": [[[-118.25, 34.05], [-118.24, 34.05]]]}})
+assert line["geometry"]["type"] == "LineString" and line["properties"]["Proj_Name"] == "5th St"
+poly = ingest.esri_to_geo({"attributes": {}, "geometry": {"rings": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}})
+assert poly["geometry"]["type"] == "MultiPolygon"
+hit = buslanes.assess(buslanes.FALLBACK[0]["coordinates"][0][1], buslanes.FALLBACK[0]["coordinates"][0][0],
+                      buslanes.fallback_lanes(), [], "fallback", "missing")
+assert hit["alert"] is True and hit["status"] == "lane" and "approximate" in hit["detail"].lower(), hit
+assert "January 2, 2027" in hit["warning"] and "$293" in hit["warning"] and "November 2, 2026" in hit["warning"]
+unknown_lane = buslanes.assess(33.70, -118.90, buslanes.fallback_lanes(), [], "fallback", "missing")
+assert unknown_lane["status"] == "unknown" and unknown_lane["alert"] is False and "Unknown" in unknown_lane["headline"]
+clear_lane = buslanes.assess(33.70, -118.90, [{
+    "name": "5th St", "limits": "Central to Hope", "operation": "WB weekdays",
+    "geom": {"type": "LineString", "coordinates": [[-118.25, 34.05], [-118.24, 34.05]]},
+    "source": buslanes.LANE_SOURCE_NAME, "buffer_m": 40,
+}], [], "loaded", "loaded")
+assert clear_lane["status"] == "clear" and clear_lane["alert"] is False
+stop_hit = buslanes.assess(34.05, -118.25, [], [{
+    "name": "7th / Figueroa", "route": "DASH A", "lat": 34.05015, "lng": -118.25, "source": "DASH",
+}], "loaded", "loaded")
+assert stop_hit["status"] == "stop" and stop_hit["alert"] is True and "DASH A" in stop_hit["warning"]
+
+busdb = sqlite3.connect("bus.db")
+busdb.executescript("""
+  CREATE TABLE meters(id,lat,lng,address,rules);
+  CREATE TABLE sweep(id,props,geom,minlat,maxlat,minlng,maxlng);
+  CREATE TABLE ppd(props,geom,minlat,maxlat,minlng,maxlng);
+  CREATE TABLE buslanes(id,name,limits,operation,geom,minlat,maxlat,minlng,maxlng,source);
+  CREATE TABLE busstops(id,name,route,lat,lng,source);
+  CREATE TABLE lots(id,name,address,kind,hours,spaces,hourly,daily,status,lat,lng,source);
+  CREATE TABLE coverage(kind,status,source,note);
+""")
+lane_geom = {"type": "LineString", "coordinates": [[-118.252, 34.050], [-118.248, 34.050]]}
+busdb.execute("INSERT INTO meters VALUES('M1',34.05,-118.25,'5TH ST',?)", (json.dumps([{
+    "kind": "limit", "days": list(range(7)), "start": 480, "end": 1080, "label": "2-hour meter",
+    "limit_min": 120, "source": "t", "confidence": "high", "hours_known": True, "topic": "meter",
+    "skip_holidays": True}]),))
+sweep_geom = _box(34.05, -118.25)
+spts = sweep_geom["coordinates"][0]
+busdb.execute("INSERT INTO sweep VALUES(?,?,?,?,?,?,?)", (
+    1, json.dumps({"Posted_Time": "10:00 am - 12:00 pm", "Day_Short": "Wed", "Route": "TEST"}),
+    json.dumps(sweep_geom), min(p[1] for p in spts), max(p[1] for p in spts),
+    min(p[0] for p in spts), max(p[0] for p in spts)))
+busdb.execute("INSERT INTO buslanes VALUES(?,?,?,?,?,?,?,?,?,?)", (
+    1, "5th St", "Central Av to Hope St", "WB 7:00 AM - 7:00 PM Weekdays", json.dumps(lane_geom),
+    34.049, 34.051, -118.253, -118.247, buslanes.LANE_SOURCE_NAME))
+busdb.execute("INSERT INTO busstops VALUES(?,?,?,?,?,?)", ("1", "5th / Hill", "DASH D", 34.0502, -118.250, "DASH"))
+busdb.execute("INSERT INTO lots VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
+    "753", "Pershing Square", "532 S Olive St", "Structure", "6 AM-8 PM", "200", "$2 / hour", "$16", "",
+    34.0522, -118.250, "LADOT City Owned Parking Lots"))
+busdb.execute("INSERT INTO coverage VALUES('bus','loaded',?,?)", (buslanes.LANE_SOURCE_NAME, "test"))
+busdb.execute("INSERT INTO coverage VALUES('stops','loaded',?,?)", (buslanes.STOP_SOURCE_NAME, "test"))
+busdb.execute("INSERT INTO coverage VALUES('lots','loaded',?,?)", ("LADOT City Owned Parking Lots", "test"))
+busdb.commit()
+busdb.close()
+server.DB = "bus.db"
+checked = server.assemble(34.05, -118.25, at("2026-10-23T14:00"))
+assert checked["can_park"] is True and checked["answer_word"] != "No", checked
+assert checked["bus"]["alert"] is True and checked["bus"]["status"] in ("lane", "both")
+assert "January 2, 2027" in checked["bus"]["warning"] and any("Bus lane camera" in w for w in checked["warnings"])
+alarms.SESSION_DB = "test-bus-sessions.db"
+for name in ("test-bus-sessions.db", "test-bus-sessions.db-wal", "test-bus-sessions.db-shm"):
+    if os.path.exists(name): os.remove(name)
+parked = server.park(34.05, -118.25, at("2026-10-23T14:00"))
+assert parked["bus"]["alert"] is True and "January 2, 2027" in parked["reason"] and parked["reminders"][0]["kind"] == "bus"
+assert parked["move_by"].startswith("2026-10-23T16:00"), parked
+bus_push = alarms.alert_content("bus", "5TH ST", parked["reason"], parked["id"])
+assert bus_push["title"] == "Bus lane camera" and bus_push["urgent"] is True and "January 2, 2027" in bus_push["body"]
+away = server.assemble(34.20, -118.50, at("2026-10-23T14:00"))
+assert away["bus"]["status"] == "clear" and away["bus"]["alert"] is False
+
+wed = server.ticket_at(34.05, -118.25, at("2026-10-21T10:30"), "ABC123")
+assert wed["verdict"] == "no_mismatch_shown", wed
+joined = (wed["headline"] + " " + wed["detail"]).lower()
+assert "may qualify" not in joined and "contest here" in joined and "eligible" not in joined
+tue = server.ticket_at(34.05, -118.25, at("2026-10-20T10:30"))
+assert tue["verdict"] == "may_qualify" and "may qualify, contest here" in (tue["headline"] + " " + tue["detail"]).lower()
+assert "not a decision" in tue["detail"].lower() and "24-1219" in tue["evidence"]
+vet_ticket = server.ticket_at(34.05, -118.25, at("2026-11-11T10:30"))
+assert vet_ticket["verdict"] == "may_qualify" and "Veterans Day" in vet_ticket["detail"]
+cesar_ticket = tickets.qualify([
+    Rule("no", [1], 8*60, 10*60, "Street sweeping", skip_holidays=True, also_sweep_holidays=True, topic="sweep"),
+], at("2026-03-31T09:00"), address="TEST ST")
+assert cesar_ticket["verdict"] == "may_qualify" and "Cesar Chavez" in cesar_ticket["detail"]
+assert "you qualify" not in cesar_ticket["evidence"].lower() and "refund approved" not in cesar_ticket["evidence"].lower()
+
+links = citylinks.reservation_links(34.05, -118.25, at("2026-10-23T14:00"), at("2026-10-23T16:00"), "Pershing Square")
+by_name = " ".join(item["url"] + " " + item["note"] for item in links)
+assert "spothero.com/search?" in by_name and "34.050000" in by_name and "2026-10-23T14" in by_name
+assert "parkwhiz.com/destination/Pershing-Square/" in by_name and "start=2026-10-23T14" in by_name
+assert "https://www.paybyphone.com/" in by_name and "API key" in by_name
+assert citylinks.quotes_configured() is False
+off = citylinks.fetch_quotes(34.05, -118.25, at("2026-10-23T14:00"), at("2026-10-23T16:00"), lambda *a, **k: (_ for _ in ()).throw(AssertionError("quote API called while off")))
+assert off["enabled"] is False and off["quotes"] == [] and "off" in off["note"]
+os.environ["GARAGE_QUOTE_API_KEY"] = "test-key"
+os.environ["GARAGE_QUOTE_API_URL"] = "https://api.parkwhiz.com/v4/quotes/"
+seen = {}
+class _QuoteResp:
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def read(self):
+        return json.dumps([{"location": {"name": "Flower Garage"}, "purchase_options": [{"price": {"USD": "$18"}}]}]).encode()
+def _opener(req, timeout=8):
+    seen["url"] = req.full_url
+    seen["auth"] = req.get_header("Authorization")
+    return _QuoteResp()
+quoted = citylinks.fetch_quotes(34.05, -118.25, at("2026-10-23T14:00"), at("2026-10-23T16:00"), _opener)
+assert quoted["enabled"] is True and quoted["quotes"][0]["name"] == "Flower Garage" and quoted["quotes"][0]["price"] == "$18"
+from urllib.parse import unquote
+assert "coordinates:34.050000,-118.250000" in unquote(seen["url"]) and seen["auth"] == "Bearer test-key", seen
+assert "test-key" not in json.dumps(quoted)
+os.environ.pop("GARAGE_QUOTE_API_KEY", None)
+os.environ.pop("GARAGE_QUOTE_API_URL", None)
+garages = server.garages_nearby(34.05, -118.25, at("2026-10-23T14:00"), at("2026-10-23T16:00"))
+assert garages["coverage"] == "loaded" and len(garages["lots"]) == 1 and garages["lots"][0]["kind"] == "Garage"
+assert garages["lots"][0]["name"] == "Pershing Square" and "City list price" in garages["lots"][0]["city_price_note"]
+assert any("spothero.com/search" in item["url"] for item in garages["lots"][0]["links"])
+assert garages["quotes"]["enabled"] is False
+
+alarms.SESSION_DB = "test-carpay.db"
+for name in ("test-carpay.db", "test-carpay.db-wal", "test-carpay.db-shm"):
+    if os.path.exists(name): os.remove(name)
+pay_token = alarms.ensure_device()
+code, payload = server.api_carpay({}, "")
+assert code == 401, payload
+code, payload = server.api_carpay({"token": pay_token, "zone": "1"}, "")
+assert code == 400 and "zone" in payload["error"].lower()
+code, payload = server.api_carpay({"token": pay_token, "zone": "17-126"}, "")
+assert code == 200 and payload["sms"] == "sms:77447&body=17126" and payload["open_url"] == payload["sms"], payload
+assert "CarPlay" in payload["carplay"] and "Send" in payload["message"] and "does not charge a card" in payload["message"]
+code, payload = server.api_carpay({"token": pay_token}, "")
+assert payload["zone"] == "17126"
+other_phone = alarms.ensure_device()
+code, payload = server.api_carpay({"token": other_phone}, "")
+assert payload["zone"] is None and payload["action"] == "parkmobile" and "parkmobile" in payload["open_url"]
+
+real_arcgis = ingest.arcgis_features
+ingest.arcgis_features = lambda *args, **kwargs: []
+try:
+    fb = sqlite3.connect("fallback.db")
+    loaded_counts = ingest.load_bus_and_lots(fb)
+    fb.commit()
+    bus_cov = fb.execute("SELECT status, note FROM coverage WHERE kind='bus'").fetchone()
+    stop_cov = fb.execute("SELECT status FROM coverage WHERE kind='stops'").fetchone()
+    lot_cov = fb.execute("SELECT status FROM coverage WHERE kind='lots'").fetchone()
+    lane_count = fb.execute("SELECT COUNT(*) FROM buslanes").fetchone()[0]
+    fb.close()
+finally:
+    ingest.arcgis_features = real_arcgis
+assert loaded_counts == (0, 0, 0)
+assert bus_cov[0] == "fallback" and "Approximate" in bus_cov[1]
+assert lane_count == len(buslanes.FALLBACK) and stop_cov[0] == "missing" and lot_cov[0] == "missing"
+
 import shutil
 shutil.rmtree(signread.PHOTO_DIR, ignore_errors=True)
 os.remove("test.db")
 for name in ("test-sessions.db", "test-sessions.db-wal", "test-sessions.db-shm",
              "test-alerts.db", "test-alerts.db-wal", "test-alerts.db-shm",
-             "test-reports.db", "test-reports.db-wal", "test-reports.db-shm", "nearby.db", "gladys.db"):
+             "test-reports.db", "test-reports.db-wal", "test-reports.db-shm", "nearby.db", "gladys.db",
+             "bus.db", "test-bus-sessions.db", "test-bus-sessions.db-wal", "test-bus-sessions.db-shm",
+             "test-carpay.db", "test-carpay.db-wal", "test-carpay.db-shm", "fallback.db"):
     if os.path.exists(name): os.remove(name)
 print("all tests passed")
