@@ -19,7 +19,7 @@ Python 3.9+. Runtime packages are `tzdata` and `pywebpush` (Web Push). City data
 3. Read the big answer: **Yes**, **No**, **Permit**, or **Unknown**. Under it: move-by time, time limit, meter price if the city published one, and a day-by-day timeline (today and the next three days).
 4. Tap **Scan sign** to photograph one or more stacked signs, or open **What does the sign say?** and type it. Confirm the reading, then tap **Use this sign**. Posted signs override the city data, and a disagreement is called out. The photo is saved with the parking session.
 5. Tap **I parked here**.
-6. Tap **Add to Calendar** and add the event. It carries three alarms: 15 minutes before, 5 minutes before, and at the deadline. This is the alarm that still rings if notifications are off or the server is asleep.
+6. Tap **Add to Calendar** and add the event. It carries four alarms: 60 minutes before, 15 minutes before, 5 minutes before, and at the deadline. This is the alarm that still rings if notifications are off or the server is asleep. The parked screen also shows a large countdown. A website cannot put a widget on the lock screen.
 7. For lock-screen alerts from the app itself (iOS 16.4 or newer):
    - Tap the **Share** button, then **Add to Home Screen**.
    - Open **Park LA** from the home screen icon (alerts do not work in a normal Safari tab).
@@ -30,7 +30,7 @@ To turn alerts on for a deploy, set the three environment variables below and re
 
 ## Auto-park when the car disconnects
 
-A web app cannot see Bluetooth or CarPlay. Keith’s car uses Bluetooth and sometimes CarPlay, so both disconnects should start the timer. Build **one** shortcut named Park LA, then add **two** automations that run it: CarPlay disconnects, and the car’s Bluetooth device disconnects. Each one gets Current Location and calls `POST /api/autopark`. The server saves the spot, schedules the 15-minute, 5-minute, and deadline alerts, and answers with a confirmation: `Parked at 5301 HOLLYWOOD BLVD, move by Mon 6:10 PM`. If this phone has allowed notifications, that same line is pushed immediately.
+A web app cannot see Bluetooth or CarPlay. Keith’s car uses Bluetooth and sometimes CarPlay, so both disconnects should start the timer. Build **one** shortcut named Park LA, then add **two** automations that run it: CarPlay disconnects, and the car’s Bluetooth device disconnects. Each one gets Current Location and calls `POST /api/autopark`. The server saves the spot, schedules the 60-minute, 15-minute, 5-minute, and deadline alerts, and answers with a confirmation: `Parked at 5301 HOLLYWOOD BLVD, move by Mon 6:10 PM`. If this phone has allowed notifications, that same line is pushed immediately.
 
 If both automations fire within 3 minutes, the second call keeps the first parking session and does not add another set of alarms, even when the two GPS readings disagree. A departure after that window gets its own timer.
 
@@ -132,6 +132,19 @@ When the curb check is on a mapped bus-priority lane (about 40 m) or next to a m
 
 If the city bus-lane layer did not load, the app uses a short list of named corridors (Alvarado, Grand, Olive, 5th, 6th, Figueroa, Aliso, Sepulveda) and says the line is approximate. Anywhere that list does not cover is **Unknown**, not a clearance. A loaded map with nothing nearby says no mapped lane or DASH stop was found. That is still not a promise: a Metro stop or a sign can ban the curb.
 
+## Red Flag Day
+
+On a posted hillside street, a red and white Red Flag sign means no parking when the Los Angeles Fire Department declares a Red Flag Day. Cars there are ticketed and towed. The street list is [NavigateLA Red Flag Restricted Areas](https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/119): the posted streets, not one dot for each sign. LAFD says more than 1,700 signs stand on those streets.
+
+The status is read from [lafd.org/redflag](https://lafd.org/redflag). If that page cannot be read, the app asks the National Weather Service for a Red Flag Warning in Los Angeles County. A weather warning is not the same as an LAFD parking ban, and the screen says so. If neither source can be read, the screen says the status could not be checked. That is not an all-clear.
+
+When your pin is on one of those streets:
+
+- If LAFD says restrictions are in effect, the answer is **No**.
+- If LAFD has posted a start time, the move-by time moves up to that clock time, and the alert says “Red Flag Day starts at … Move your car off this street or it could get towed.”
+- If restrictions are not in effect, you still see that this street is posted.
+- While you are parked on that street, the server checks again about every 10 minutes and sends a push when a Red Flag Day is declared or about to start. The free server has to be awake to send it. Opening the app checks again.
+
 ## Street-sweeping ticket refunds
 
 LADOT has said it is auditing street-sweeping citations and will reimburse paid citations it decides were issued in error. The City Council asked for that review in [council file 24-1219-S1](https://lms.lacity.gov/files/24-1219-S1). **Ticket or tow** explains this and links to LADOT’s contest page, the citation payment page, and the council file.
@@ -161,6 +174,10 @@ Wired to live city files (refreshed when Render builds, via `ingest.py`):
 | [NavigateLA Bus Priority Lanes (Existing)](https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/158) | Centerlines of installed bus-priority lanes, with limits and the hours the city printed (`WB 7:00 AM - 7:00 PM Weekdays`, `At All Times`, and so on). | A warning within about 40 m. Not a yes/no. If this layer does not download, a short labeled list of those corridors is used and everywhere else is Unknown. |
 | [Downtown DASH stops](https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/13) and [Community DASH stops](https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/164) | Stop name, route, and a point. | A warning within about 30 m. ABLE’s first cameras ride DASH buses. Other agencies’ stops are not in these two layers. |
 | [LADOT City Owned Parking Lots](https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/2) | Lot name, address, surface lot or structure, hours, spaces, and the city’s listed hourly and daily price. | **Garages nearby**. The listed price is the city’s list, not a SpotHero or ParkWhiz quote. |
+| [NavigateLA Red Flag Restricted Areas](https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/119) | Posted Red Flag streets as lines, with the street name. LAFD counts more than 1,700 signs on these streets. | A warning within about 40 m. A ban only when [LAFD](https://lafd.org/redflag) says restrictions are in effect. |
+| [LA Express Park, December 1, 2026 rates](https://www.laexpresspark.org/new-rates-in-dtla-hollywood-and-westwood-2-2-3/) | Average demand-price changes, not a price for one space. Downtown about 24 to 30 cents an hour higher, Hollywood about 21 to 33 cents, Westwood about 12 to 24 cents. Venice’s winter average is about 4 to 11 cents lower. | A note in those neighborhoods from December 1, 2026. The number in the answer is still the LADOT inventory price. The meter screen is the exact price. |
+
+Meter prices are downloaded from that inventory every time Render builds the app. On December 8, 2026 a Hollywood Boulevard row in the inventory still listed `$1.50`. LA Express Park’s December 1 demand prices are an average on top of that list, so the app names the average change and still tells you to read the meter.
 
 Meter rows do **not** include operating hours. The feed’s own description mentions hours, but the published columns are space, block, meter type, rate type, rate range, time limit, and coordinates. When hours are missing, the app says so and still offers a cautious “if the meter is running, the time limit ends at …” deadline. It does not pretend every meter runs 8 AM to 8 PM.
 
@@ -207,7 +224,7 @@ These are placeholders. The screen says they are missing and the sign form is ho
 
 ## Alarms
 
-Reminders default to 15 minutes before, 5 minutes before, and an urgent alert at the deadline. **Alert times** on the phone changes those lead times. The deadline push uses Web Push urgency `high`, `requireInteraction` where the browser supports it (iOS ignores that flag), a distinct “Move your car now” title, and a new notification tag so the phone sounds again. While the page is open, that alert plays a louder beep and a long vibration. iOS does not let a website choose the lock-screen sound.
+Reminders default to 60 minutes before, 15 minutes before, 5 minutes before, and an urgent alert at the deadline. The parked screen shows a large live countdown and the clock time to move. A website cannot add a real iPhone lock-screen widget, so Add to Calendar is the alarm that still rings if notifications are off. The calendar file has an alarm for each of those lead times and one at the deadline. **Alert times** on the phone changes those lead times. The deadline push uses Web Push urgency `high`, `requireInteraction` where the browser supports it (iOS ignores that flag), a distinct “Move your car now” title, and a new notification tag so the phone sounds again. While the page is open, that alert plays a louder beep and a long vibration. iOS does not let a website choose the lock-screen sound.
 
 If you do not tap **I moved it** or **Snooze**, the urgent alert repeats every 3 minutes until 15 minutes after the deadline. Ending the session deletes every alert that has not been sent.
 
@@ -231,10 +248,10 @@ Put the three lines in the Render service environment:
 - `VAPID_PRIVATE_KEY` (one line, with `\n` between the PEM lines)
 - `VAPID_SUBJECT` — a real `mailto:` address. Apple requires one.
 
-`render.yaml` declares the names with `sync: false`, so a blueprint sync does not overwrite dashboard values. Redeploy after saving them. `GET /push/public-key` returns `configured: false` until both keys are set.
+`render.yaml` declares the names with `sync: false`, so a blueprint sync does not overwrite dashboard values. Redeploy after saving them. `GET /push/public-key` returns `configured: false` until the public and private keys are set, and `missing` lists every name that is still empty. Apple also requires `VAPID_SUBJECT`. If that line is empty, the app says so even when the two keys are set. Until those are in the Render dashboard, Add to Calendar is the alarm that still rings.
 
 ## Rules the evaluator already covers
 
-Weekdays are Monday = 0. A rule with `start > end` runs past midnight. `no` beats `permit` beats `limit` when they overlap. A time limit stops when its own hours end, and the next deadline can be sweeping or a tow window. Tests in `test_backend.py` cover those cases plus sweeping weekdays, holiday observation (including a Saturday holiday’s Friday), Cesar Chavez, the day after Thanksgiving, a red curb that stays in force on July 4, sign entry, the 15 / 5 / 0 reminders, a bus-lane warning that does not flip the answer to No, an Unknown bus lane when the map is missing, a sweeping ticket that may qualify on a holiday or outside the posted hours, a ticket the schedule does not contradict, garage reservation links, and the 77447 pay shortcut.
+Weekdays are Monday = 0. A rule with `start > end` runs past midnight. `no` beats `permit` beats `limit` when they overlap. A time limit stops when its own hours end, and the next deadline can be sweeping or a tow window. Tests in `test_backend.py` cover those cases plus sweeping weekdays, holiday observation (including a Saturday holiday’s Friday), Cesar Chavez, the day after Thanksgiving, a red curb that stays in force on July 4, sign entry, the 60 / 15 / 5 / 0 reminders, a bus-lane warning that does not flip the answer to No, an Unknown bus lane when the map is missing, a sweeping ticket that may qualify on a holiday or outside the posted hours, a ticket the schedule does not contradict, garage reservation links, the 77447 pay shortcut, a Red Flag ban only when LAFD says it is in effect, an unknown Red Flag status that is not treated as all clear, and the December 2026 meter-rate note.
 
 Posted signs always override this app. Data may be out of date.

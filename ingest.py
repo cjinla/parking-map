@@ -154,6 +154,48 @@ def index_posted(rows):
     return {base: [{"days": sorted(days), "start": a, "end": b} for (a, b), days in sorted(groups.items())]
             for base, groups in buckets.items()}
 
+# Approximate neighborhoods for LA Express Park’s December 1, 2026 average change.
+# The meter screen is still the exact price. These boxes only decide when to mention the average.
+_EXPRESS_AREAS = (
+    ("Downtown", 34.030, 34.065, -118.270, -118.225,
+     "In Downtown the average is about 24 to 30 cents an hour higher, depending on the time of day."),
+    ("Hollywood", 34.090, 34.110, -118.355, -118.295,
+     "In Hollywood the average is about 21 to 33 cents an hour higher."),
+    ("Westwood", 34.052, 34.072, -118.455, -118.425,
+     "In Westwood the average is about 12 to 24 cents an hour higher."),
+    ("Venice", 33.968, 34.012, -118.485, -118.435,
+     "In Venice the winter average is about 4 to 11 cents an hour lower than last fall and winter."),
+)
+EXPRESS_PARK_URL = "https://www.laexpresspark.org/new-rates-in-dtla-hollywood-and-westwood-2-2-3/"
+
+
+def express_park_note(lat, lng, address, when):
+    """Mention the Dec 1, 2026 average change. Does not replace the inventory price."""
+    try:
+        day = when.date()
+    except AttributeError:
+        return ""
+    from datetime import date
+    if day < date(2026, 12, 1):
+        return ""
+    area = ""
+    for name, south, north, west, east, sentence in _EXPRESS_AREAS:
+        if south <= lat <= north and west <= lng <= east:
+            area = sentence
+            break
+    if not area:
+        blob = (address or "").upper()
+        for name, _s, _n, _w, _e, sentence in _EXPRESS_AREAS:
+            if name.upper() in blob:
+                area = sentence
+                break
+    if not area:
+        return ""
+    return ("LA Express Park changed demand prices on December 1, 2026. " + area +
+            " The price shown here is from the LADOT meter inventory, loaded when this server is built. "
+            "The meter screen is the exact price for this space.")
+
+
 def meter_rules(rec):
     """The city's public feed has a limit and a price, but no enforced hours, so hours_known stays False
     unless a future version of the data adds them. Meter limits are suspended on LADOT holidays."""
@@ -238,8 +280,9 @@ def load():
     except Exception as e:
         print("Warning: permit districts not loaded:", e)
     lanes, stops, lots = load_bus_and_lots(db)
+    flags = load_redflag(db)
     db.commit()
-    print(f"Loaded {n} meters, {s} sweeping routes, {p} permit districts, {lanes} bus lanes, {stops} DASH stops, and {lots} city lots into {DB}")
+    print(f"Loaded {n} meters, {s} sweeping routes, {p} permit districts, {lanes} bus lanes, {stops} DASH stops, {lots} city lots, and {flags} Red Flag streets into {DB}")
 
 
 BUS_LANES = "https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/158"
@@ -399,6 +442,44 @@ def load_bus_and_lots(db):
             "lots", "missing", lot_source, "City-owned lot list did not load."))
         print("Warning: city lots not loaded", flush=True)
     return lane_n, stop_n, lot_n
+
+
+REDFLAG_LAYER = "https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/119"
+REDFLAG_FIELDS = "STREET,ID,TOOLTIP"
+
+
+def load_redflag(db):
+    """Posted Red Flag streets. A failed download does not undo the meter load."""
+    import redflag
+    db.executescript("""
+      DROP TABLE IF EXISTS redflag;
+      CREATE TABLE redflag(id INTEGER, street TEXT, geom TEXT, minlat REAL, maxlat REAL, minlng REAL, maxlng REAL, source TEXT);
+    """)
+    db.execute("DELETE FROM coverage WHERE kind='redflag'")
+    feats = arcgis_features(REDFLAG_LAYER, REDFLAG_FIELDS)
+    count = 0
+    for feat in feats:
+        geom = feat.get("geometry") or {}
+        if geom.get("type") not in ("LineString", "MultiLineString"):
+            continue
+        try:
+            box = _bbox(geom["coordinates"], 0.0008)
+        except (ValueError, TypeError):
+            continue
+        props = feat.get("properties") or {}
+        street = str(_prop(props, "STREET") or _prop(props, "TOOLTIP") or "").strip()[:80]
+        db.execute("INSERT INTO redflag VALUES(?,?,?,?,?,?,?,?)", (
+            count, street, json.dumps(geom), box[0], box[1], box[2], box[3], redflag.ZONE_NAME))
+        count += 1
+    if count:
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", (
+            "redflag", "loaded", redflag.ZONE_NAME, f"{count} streets. " + redflag.ZONE_NOTE))
+        print(f"Red Flag streets: {count}", flush=True)
+    else:
+        db.execute("INSERT INTO coverage VALUES(?,?,?,?)", (
+            "redflag", "missing", redflag.ZONE_NAME, "Red Flag street layer did not load. " + redflag.ZONE_NOTE))
+        print("Warning: Red Flag streets not loaded", flush=True)
+    return count
 
 if __name__ == "__main__":
     load()
