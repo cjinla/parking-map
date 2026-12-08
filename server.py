@@ -20,9 +20,10 @@ import alarms
 import buslanes
 import citylinks
 import parkdetect
+import redflag
 import signread
 import tickets
-from ingest import DB as DATA_DB
+from ingest import DB as DATA_DB, EXPRESS_PARK_URL, express_park_note
 from rules import (Rule, WEEKDAYS, address_side, answer, apply_curb_side, apply_sign, clock_label,
                    holiday_calendar, parse_days, permit_covers, rule_from_json, to_dict)
 from signparse import sign_conflicts
@@ -34,7 +35,8 @@ COVERAGE = ("Uses LADOT meter locations, rates, and time limits; posted sweeping
             "days and hours; major-street sweeping areas; and permit-district boundaries. "
             "Meter hours, tow-away zones, and red curbs are not in those feeds. "
             "A mapped bus lane or DASH stop is a camera warning, not a change to the yes or no answer. "
-            "City-owned lots are listed so you can open a reservation search. This app does not sell parking.")
+            "City-owned lots are listed so you can open a reservation search. This app does not sell parking. "
+            "A posted Red Flag street is a tow warning when LAFD says restrictions are in effect.")
 DISCLAIMER = "Posted signs always override this app. Data may be out of date."
 SOURCES = [
     {"name": "LADOT metered parking inventory and policies", "url": "https://data.lacity.org/Transportation/LADOT-Metered-Parking-Inventory-Policies/s49e-q6j2"},
@@ -47,6 +49,9 @@ SOURCES = [
     {"name": buslanes.STOP_SOURCE_NAME, "url": buslanes.STOP_SOURCE_URLS[0]},
     {"name": "LADOT city-owned parking lots", "url": "https://maps.lacity.org/lahub/rest/services/LADOT/MapServer/2"},
     {"name": "LADOT ABLE bus lane cameras", "url": buslanes.ABLE_URL},
+    {"name": redflag.ZONE_NAME, "url": redflag.ZONE_URL},
+    {"name": "LAFD Red Flag parking restrictions", "url": redflag.LAFD_URL},
+    {"name": "LA Express Park December 2026 meter rates", "url": EXPRESS_PARK_URL},
     {"name": "Council file 24-1219-S1 (street-sweeping audit)", "url": citylinks.COUNCIL_SWEEP},
 ]
 FILES = {
@@ -364,6 +369,25 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
     bus = bus_at(lat, lng)
     if bus.get("alert") and bus.get("warning") and bus["warning"] not in warnings:
         warnings.append(bus["warning"])
+    zone = redflag_zone(lat, lng)
+    rf = redflag.explain(zone, redflag.get_status(now) if zone.get("in_zone") else None)
+    if rf.get("warning") and rf["warning"] not in warnings:
+        warnings.insert(0, rf["warning"])
+    if rf.get("ban"):
+        out.update(status="no", can_park=False, answer_word="No", headline="Do not park here",
+                   reason=rf.get("push") or "Red Flag Day parking ban", move_by=now.isoformat(), move_by_text="Now")
+    elif rf.get("status") == "scheduled" and rf.get("starts_at") and out.get("status") not in ("no", "permit"):
+        start = datetime.fromisoformat(rf["starts_at"])
+        current = datetime.fromisoformat(out["move_by"]) if out.get("move_by") else None
+        if current is None or start < current:
+            out["move_by"] = start.isoformat()
+            out["move_by_text"] = clock_label(start)
+            out["reason"] = rf.get("push") or "Red Flag Day parking ban starts"
+            if out.get("facts"):
+                out["facts"]["move_by"] = out["move_by_text"]
+    rate_note = express_park_note(lat, lng, spot.get("address"), now)
+    if rate_note and rate_note not in warnings:
+        warnings.append(rate_note)
     reports = _report_view(alarms.active_reports(lat, lng, now), lat, lng)
     blocks = [r for r in reports if r["kind"] == "temp_no_parking" and r["distance_m"] <= 40]
     if blocks:
@@ -382,10 +406,53 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
         saved_permit=saved_permit, curb_side=(curb_side or "").strip().lower(),
         address_side=address_side(spot.get("address")),
         block=block_spaces(spot.get("address"), lat, lng) if spot.get("meter_used") else [],
-        bus=bus)
+        bus=bus, redflag=rf)
+    if rate_note and out.get("facts") is not None:
+        out["facts"]["meter_note"] = rate_note
+    if zone.get("map") != "loaded":
+        gaps = list(out.get("gaps") or [])
+        if not any(item.get("id") == "redflag" for item in gaps):
+            gaps.append({"id": "redflag", "text": "The Red Flag street map is not loaded, so this app cannot tell if this curb is posted. A red and white Red Flag sign still means no parking when LAFD declares a Red Flag Day."})
+        out["gaps"] = gaps
     if out.get("hours_known") is False:
         out["confidence"] = "low"
     return out
+
+
+def redflag_zone(lat, lng):
+    """Nearest posted Red Flag street within 40 m, or a note that the map is missing."""
+    try:
+        db = sqlite3.connect(DB)
+    except sqlite3.Error:
+        return {"in_zone": False, "map": "missing", "street": "", "distance_m": None}
+    try:
+        try:
+            cov = db.execute("SELECT status, note FROM coverage WHERE kind='redflag'").fetchone()
+        except sqlite3.OperationalError:
+            return {"in_zone": False, "map": "missing", "street": "", "distance_m": None}
+        if not cov or cov[0] != "loaded":
+            return {"in_zone": False, "map": "missing", "street": "", "distance_m": None, "note": (cov[1] if cov else "") or ""}
+        try:
+            rows = db.execute(
+                "SELECT street, geom FROM redflag WHERE ? BETWEEN minlat AND maxlat AND ? BETWEEN minlng AND maxlng",
+                (lat, lng)).fetchall()
+        except sqlite3.OperationalError:
+            return {"in_zone": False, "map": "missing", "street": "", "distance_m": None}
+        best = None
+        for street, geom in rows:
+            try:
+                parsed = json.loads(geom)
+            except (TypeError, ValueError):
+                continue
+            dist = buslanes.geom_distance_m(lat, lng, parsed)
+            if dist is not None and dist <= redflag.MATCH_METERS and (best is None or dist < best[0]):
+                best = (dist, street)
+        if not best:
+            return {"in_zone": False, "map": "loaded", "street": "", "distance_m": None}
+        return {"in_zone": True, "map": "loaded", "street": best[1] or "a posted Red Flag street",
+                "distance_m": int(round(best[0]))}
+    finally:
+        db.close()
 
 def _report_view(rows, lat, lng):
     out = []
@@ -489,11 +556,16 @@ def park(lat, lng, now, sign=None, has_permit=False, radius=40, sub_id=None, sea
     when = _alarm_at(result, now)
     snapshot = json.dumps({"rules": result.get("rules"), "warnings": result.get("warnings"),
                            "headline": result.get("headline"), "checked_at": result.get("checked_at"),
-                           "bus": result.get("bus")})
+                           "bus": result.get("bus"), "redflag": result.get("redflag")})
     saved = alarms.save_park(lat, lng, result.get("address") or result.get("segment"), when,
                              result.get("reason"), result.get("headline"), sub_id, now, device_token, settings, snapshot)
+    reminders = list(saved["reminders"])
+    flag = result.get("redflag") or {}
+    if flag.get("ban") or flag.get("status") == "scheduled":
+        reminders = [alarms.add_now_reminder(saved["id"], now, "redflag")] + reminders
     if (result.get("bus") or {}).get("alert"):
-        saved["reminders"] = [alarms.add_now_reminder(saved["id"], now, "bus")] + list(saved["reminders"])
+        reminders = [alarms.add_now_reminder(saved["id"], now, "bus")] + reminders
+    saved["reminders"] = reminders
     result.update(saved)
     result["alarm_at"] = saved["alarm_at"]
     return result
@@ -724,8 +796,18 @@ class H(BaseHTTPRequestHandler):
         if path == "/help":
             refund = citylinks.sweeping_refund_copy()
             return self.reply(200, {"links": citylinks.help_links(), "sweeping_refund": refund})
+        if path == "/api/redflag":
+            try:
+                lat, lng = float(q["lat"]), float(q["lng"])
+            except (KeyError, ValueError):
+                return self.reply(400, {"error": "give lat and lng"})
+            zone = redflag_zone(lat, lng)
+            status = redflag.get_status(self.when(q.get("at"))) if zone.get("in_zone") else None
+            return self.reply(200, redflag.explain(zone, status))
         if path == "/push/public-key":
-            return self.reply(200, {"publicKey": os.environ.get("VAPID_PUBLIC_KEY", ""), "configured": alarms.push_configured()})
+            missing = alarms.push_missing()
+            return self.reply(200, {"publicKey": os.environ.get("VAPID_PUBLIC_KEY", ""),
+                                    "configured": alarms.push_configured(), "missing": missing})
         if path == "/api/device/latest":
             return self.latest_park()
         ics = re.fullmatch(r"/park/([a-f0-9]{32})\.ics", path)
@@ -1067,8 +1149,15 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+def redflag_watch():
+    """Tell parked cars on a posted street when LAFD declares a Red Flag Day."""
+    now = datetime.now(TZ)
+    status = redflag.get_status(now, force=True)
+    redflag.notify(alarms.redflag_parks(), status, alarms.push_to_sub, alarms.claim_redflag)
+
+
 def main():
-    threading.Thread(target=alarms.scheduler_loop, daemon=True).start()
+    threading.Thread(target=alarms.scheduler_loop, kwargs={"extra": redflag_watch}, daemon=True).start()
     port = int(os.environ.get("PORT", 8080))
     print(f"listening on {port}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

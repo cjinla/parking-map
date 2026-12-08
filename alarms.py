@@ -11,10 +11,10 @@ from zoneinfo import ZoneInfo
 SESSION_DB = os.environ.get("SESSION_DB", "sessions.db")
 TZ = ZoneInfo("America/Los_Angeles")
 LOCK = threading.Lock()
-# Defaults: 15 and 5 minutes before, an urgent alert at the deadline, then a
+# Defaults: 60, 15, and 5 minutes before, an urgent alert at the deadline, then a
 # repeat every 3 minutes until 15 minutes after the deadline or the driver responds.
 DEFAULT_SETTINGS = {
-    "lead_minutes": [15, 5],
+    "lead_minutes": [60, 15, 5],
     "repeat_minutes": 3,
     "repeat_for_minutes": 15,
     "night_hour": 20,
@@ -46,6 +46,8 @@ def connect():
         note TEXT, created TEXT, expires TEXT, confirms INTEGER DEFAULT 1);
       CREATE TABLE IF NOT EXISTS report_votes (
         report_id TEXT, device_token TEXT, PRIMARY KEY (report_id, device_token));
+      CREATE TABLE IF NOT EXISTS redflag_sent (
+        park_id TEXT, flag_key TEXT, sent_at TEXT, PRIMARY KEY (park_id, flag_key));
     """)
     cols = {row[1] for row in conn.execute("PRAGMA table_info(parks)")}
     if "device_token" not in cols:
@@ -537,6 +539,18 @@ def build_ics(uid, start, summary, description, leads=None):
     return "\r\n".join(lines) + "\r\n"
 
 
+def push_missing():
+    """Names of the VAPID settings that are still empty. Subject is required by Apple."""
+    missing = []
+    if not os.environ.get("VAPID_PUBLIC_KEY"):
+        missing.append("VAPID_PUBLIC_KEY")
+    if not os.environ.get("VAPID_PRIVATE_KEY"):
+        missing.append("VAPID_PRIVATE_KEY")
+    if not os.environ.get("VAPID_SUBJECT"):
+        missing.append("VAPID_SUBJECT")
+    return missing
+
+
 def push_configured():
     return bool(os.environ.get("VAPID_PUBLIC_KEY") and os.environ.get("VAPID_PRIVATE_KEY"))
 
@@ -553,6 +567,13 @@ def alert_content(kind, address, reason, pid):
             "title": title, "body": body, "tag": f"park-{pid}-sweep5-{int(time.time())}",
             "url": "/?park=" + pid, "level": "loud", "requireInteraction": True, "urgent": True,
             "renotify": True, "vibrate": [600, 200, 600, 200, 800],
+        }
+    if kind == "redflag":
+        title, body = "Red Flag Day", why
+        return {
+            "title": title, "body": body, "tag": f"park-{pid}-redflag-{int(time.time())}",
+            "url": "/?park=" + pid, "level": "final", "requireInteraction": True, "urgent": True,
+            "renotify": True, "vibrate": [500, 200, 500, 200, 700],
         }
     if kind == "bus":
         title, body = "Bus lane camera", why
@@ -657,10 +678,47 @@ def send_due(now, sender=None):
     return sent
 
 
-def scheduler_loop(interval=30):
+def redflag_parks():
+    """Parked sessions whose saved check said the street is a Red Flag zone."""
+    conn = connect()
+    rows = conn.execute("""
+        SELECT parks.id, parks.address, parks.snapshot, subs.endpoint, subs.p256dh, subs.auth
+        FROM parks LEFT JOIN subs ON subs.id = parks.sub_id
+        WHERE parks.cancelled=0
+    """).fetchall()
+    out = []
+    for pid, address, snapshot, endpoint, p256dh, auth in rows:
+        try:
+            data = json.loads(snapshot or "{}")
+        except json.JSONDecodeError:
+            continue
+        flag = data.get("redflag") or {}
+        if not flag.get("in_zone"):
+            continue
+        out.append({"id": pid, "address": address, "street": flag.get("street") or address or "",
+                    "endpoint": endpoint, "p256dh": p256dh, "auth": auth})
+    return out
+
+
+def claim_redflag(park_id, key):
+    """True the first time this declaration is recorded for this parked car."""
+    with LOCK:
+        conn = connect()
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO redflag_sent(park_id, flag_key, sent_at) VALUES(?,?,?)",
+            (park_id, key[:80], datetime.now(TZ).isoformat()))
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def scheduler_loop(interval=30, extra=None, extra_every=600):
+    last_extra = 0
     while True:
         try:
             send_due(datetime.now(TZ))
+            if extra and time.time() - last_extra >= extra_every:
+                extra()
+                last_extra = time.time()
         except Exception as e:
             print("reminder loop:", e, flush=True)
         time.sleep(interval)

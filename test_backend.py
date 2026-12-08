@@ -217,7 +217,7 @@ code, payload = server.api_autopark(
 assert code == 200, payload
 assert payload["message"] == "Parked at HOLLYWOOD BLVD, move by Fri 4:00 PM", payload
 assert payload["alarm_at"].startswith("2026-10-23T16:00")
-assert [r["minutes_before"] for r in payload["reminders"]] == [15, 5, 0]
+assert [r["minutes_before"] for r in payload["reminders"]] == [60, 15, 5, 0]
 assert pushes == []
 linked = alarms.ensure_device(sub={"endpoint": "https://push.example/auto", "keys": {"p256dh": "k", "auth": "a"}})
 code, payload = server.api_autopark(
@@ -237,13 +237,13 @@ def counts(sql, args):
     finally:
         conn.close()
 assert counts("SELECT COUNT(*) FROM parks WHERE device_token=? AND cancelled=0", (linked,)) == 1
-assert counts("SELECT COUNT(*) FROM reminders WHERE park_id=?", (payload["id"],)) == 3
-# After the window, a new departure gets its own session and its own three reminders.
+assert counts("SELECT COUNT(*) FROM reminders WHERE park_id=?", (payload["id"],)) == 4
+# After the window, a new departure gets its own session and its own 60 / 15 / 5 / deadline reminders.
 code, later = server.api_autopark(
     {"token": linked, "lat": 34.1016, "lng": -118.3387}, "", at("2026-10-23T14:04"), grab)
 assert code == 200 and later["duplicate"] is False and later["id"] != payload["id"], later
-assert counts("SELECT COUNT(*) FROM reminders WHERE park_id=?", (later["id"],)) == 3
-assert counts("SELECT COUNT(*) FROM reminders WHERE park_id=?", (payload["id"],)) == 3
+assert counts("SELECT COUNT(*) FROM reminders WHERE park_id=?", (later["id"],)) == 4
+assert counts("SELECT COUNT(*) FROM reminders WHERE park_id=?", (payload["id"],)) == 4
 red_token = alarms.ensure_device()
 code, red = server.api_autopark(
     {"token": red_token, "lat": 34.2, "lng": -118.2}, "", at("2026-10-23T14:00"), grab)
@@ -256,7 +256,7 @@ assert code == 200 and "No move-by time" in nowhere["message"]
 sweep_deadline = at("2026-10-21T08:00")  # Wednesday 8 AM
 planned = alarms.plan_alerts(sweep_deadline, at("2026-10-20T15:00"), "Street sweeping starts")
 kinds = [a["kind"] for a in planned]
-assert kinds == ["night", "morning", "15", "5", "now"], kinds
+assert kinds == ["night", "morning", "60", "15", "5", "now"], kinds
 assert next(a["at"] for a in planned if a["kind"] == "night") == at("2026-10-20T20:00")
 assert next(a["at"] for a in planned if a["kind"] == "morning") == at("2026-10-21T07:00")
 afternoon = alarms.plan_alerts(at("2026-10-21T14:00"), at("2026-10-20T12:00"), "Tow-away / no stopping starts")
@@ -268,7 +268,7 @@ assert next(a["at"] for a in early if a["kind"] == "morning") == at("2026-10-21T
 custom = alarms.plan_alerts(at("2026-10-23T16:00"), at("2026-10-23T14:00"), "2-hour meter ends", {"lead_minutes": [30, 10]})
 assert [a["minutes_before"] for a in custom if a["minutes_before"] is not None] == [30, 10, 0]
 meter_only = alarms.plan_alerts(at("2026-10-23T16:00"), at("2026-10-23T14:00"), "2-hour meter ends")
-assert [a["kind"] for a in meter_only] == ["15", "5", "now"]
+assert [a["kind"] for a in meter_only] == ["60", "15", "5", "now"]
 final = alarms.alert_content("now", "HOLLYWOOD BLVD", "Street sweeping starts", "abc")
 assert final["title"] == "Move your car now" and final["requireInteraction"] is True and final["urgent"] is True and final["level"] == "final"
 lead = alarms.alert_content("15", "HOLLYWOOD BLVD", "2-hour meter ends", "abc")
@@ -400,7 +400,7 @@ paid_park = alarms.save_park(34.1, -118.3, "THERE ST", at("2026-10-23T12:00"), "
                              None, at("2026-10-23T10:00"), token)
 moved = alarms.reschedule_paid(paid_park["id"], at("2026-10-23T14:00"), at("2026-10-23T10:05"))
 assert moved["ok"] and moved["alarm_at"].startswith("2026-10-23T14:00")
-assert [r["kind"] for r in moved["reminders"]] == ["15", "5", "now"]
+assert [r["kind"] for r in moved["reminders"]] == ["60", "15", "5", "now"]
 sweep_park = alarms.save_park(34.1, -118.3, "THERE ST", at("2026-10-23T12:00"), "Street sweeping", "Sweeping",
                               None, at("2026-10-23T10:00"), token)
 kept = alarms.reschedule_paid(sweep_park["id"], at("2026-10-23T15:00"), at("2026-10-23T10:05"))
@@ -662,6 +662,113 @@ assert loaded_counts == (0, 0, 0)
 assert bus_cov[0] == "fallback" and "Approximate" in bus_cov[1]
 assert lane_count == len(buslanes.FALLBACK) and stop_cov[0] == "missing" and lot_cov[0] == "missing"
 
+# Red Flag status, posted streets, countdown leads, and the December meter note.
+import redflag
+clear_html = '<div class="red-flag-block green"><time datetime="2026-12-08T08:41:51Z"></time><strong>RED FLAG PARKING RESTRICTIONS ARE NOT IN EFFECT</strong></div>'
+parsed = redflag.parse_lafd_html(clear_html, at("2026-12-08T08:00"))
+assert parsed["status"] == "clear" and parsed["source"] == "lafd" and "not in effect" in parsed["summary"].lower()
+active_html = "<strong>RED FLAG PARKING RESTRICTIONS ARE IN EFFECT</strong>"
+assert redflag.parse_lafd_html(active_html, at("2026-12-08T08:00"))["status"] == "in_effect"
+soon_html = "<strong>RED FLAG PARKING RESTRICTIONS WILL BE IN EFFECT AT 8:00 AM</strong>"
+soon = redflag.parse_lafd_html(soon_html, at("2026-12-08T06:00"))
+assert soon["status"] == "scheduled" and soon["starts_text"] == "8:00 AM" and soon["starts_at"].startswith("2026-12-08T08:00"), soon
+assert "not an all-clear" in redflag.parse_lafd_html("<html>no status</html>", at("2026-12-08T08:00"))["summary"].lower()
+nws_only = redflag.combine(None, "down", redflag.parse_nws({"features": [{"properties": {
+    "event": "Red Flag Warning", "areaDesc": "Los Angeles County", "onset": "2026-12-09T16:00:00+00:00"}}]}), None)
+assert nws_only["status"] == "nws" and "not the same" in nws_only["summary"] and "not an all-clear" in nws_only["summary"].lower()
+assert redflag.combine(parsed, None, nws_only, None)["status"] == "clear"
+both_down = redflag.combine(None, "down", None, "down")
+assert both_down["status"] == "unknown" and "not an all-clear" in both_down["summary"].lower()
+class _Body:
+    def __init__(self, text): self.text = text
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def read(self): return self.text.encode()
+def _open(req, timeout=12):
+    if "lafd.org" in req.full_url:
+        raise OSError("lafd down")
+    return _Body(json.dumps({"features": [{"properties": {"event": "Red Flag Warning", "areaDesc": "Los Angeles County", "onset": "2026-12-09T16:00:00+00:00"}}]}))
+fetched = redflag.fetch_status(at("2026-12-08T08:00"), _open)
+assert fetched["status"] == "nws" and fetched["source"] == "nws"
+sent_flags = []
+def _send(sub, payload):
+    sent_flags.append(payload["body"])
+    return True
+seen_keys = set()
+def _claim(pid, key):
+    if (pid, key) in seen_keys:
+        return False
+    seen_keys.add((pid, key))
+    return True
+flag_status = {"status": "scheduled", "starts_at": "2026-12-09T08:00:00-08:00", "starts_text": "8:00 AM", "checked": "t", "source": "lafd"}
+assert redflag.notify([{"id": "park1", "street": "MULHOLLAND DR", "endpoint": "https://push.example/z", "p256dh": "k", "auth": "a"}],
+                      flag_status, _send, _claim) == 1
+assert "Red Flag Day starts at 8:00 AM" in sent_flags[0] and "towed" in sent_flags[0]
+assert redflag.notify([{"id": "park1", "street": "MULHOLLAND DR", "endpoint": "https://push.example/z", "p256dh": "k", "auth": "a"}],
+                      flag_status, _send, _claim) == 0
+
+flag_line = {"type": "LineString", "coordinates": [[-118.401, 34.120], [-118.399, 34.120]]}
+fdb = sqlite3.connect("redflag.db")
+fdb.executescript("""CREATE TABLE meters(id,lat,lng,address,rules);
+  CREATE TABLE redflag(id,street,geom,minlat,maxlat,minlng,maxlng,source);
+  CREATE TABLE coverage(kind,status,source,note);""")
+fdb.execute("INSERT INTO meters VALUES('F1',34.12,-118.40,'MULHOLLAND DR',?)", (json.dumps([{
+    "kind": "limit", "days": list(range(7)), "start": 480, "end": 1080, "label": "2-hour meter",
+    "limit_min": 120, "hours_known": True, "topic": "meter", "skip_holidays": True}]),))
+fdb.execute("INSERT INTO redflag VALUES(1,'MULHOLLAND DR',?,34.119,34.121,-118.402,-118.398,?)",
+            (json.dumps(flag_line), redflag.ZONE_NAME))
+fdb.execute("INSERT INTO coverage VALUES('redflag','loaded',?,?)", (redflag.ZONE_NAME, "test"))
+fdb.commit()
+fdb.close()
+server.DB = "redflag.db"
+try:
+    redflag.set_status_for_tests({"status": "in_effect", "source": "lafd", "source_url": redflag.LAFD_URL,
+                                 "checked": "t", "starts_at": None, "starts_text": "", "summary": "in effect"})
+    banned = server.assemble(34.12, -118.40, at("2026-12-08T14:00"))
+    assert banned["answer_word"] == "No" and banned["can_park"] is False and banned["redflag"]["ban"] is True, banned
+    assert "towed" in banned["redflag"]["warning"].lower()
+    redflag.set_status_for_tests({"status": "clear", "source": "lafd", "source_url": redflag.LAFD_URL,
+                                 "checked": "t", "starts_at": None, "starts_text": "", "summary": "not in effect"})
+    posted = server.assemble(34.12, -118.40, at("2026-12-08T14:00"))
+    assert posted["can_park"] is True and posted["redflag"]["in_zone"] is True and "not in effect" in posted["redflag"]["warning"].lower()
+    redflag.set_status_for_tests({"status": "unknown", "source": "lafd", "source_url": redflag.LAFD_URL,
+                                 "checked": "", "starts_at": None, "starts_text": "",
+                                 "summary": "Red Flag status could not be checked. This is not an all-clear."})
+    unsure = server.assemble(34.12, -118.40, at("2026-12-08T14:00"))
+    assert unsure["can_park"] is True and "not an all-clear" in unsure["redflag"]["warning"].lower()
+    redflag.set_status_for_tests({"status": "scheduled", "source": "lafd", "source_url": redflag.LAFD_URL,
+                                 "checked": "t", "starts_at": at("2026-12-08T15:00").isoformat(), "starts_text": "3:00 PM",
+                                 "summary": "starts"})
+    coming = server.assemble(34.12, -118.40, at("2026-12-08T14:00"))
+    assert coming["can_park"] is True and coming["move_by"].startswith("2026-12-08T15:00"), coming
+    assert "3:00 PM" in coming["reason"] and "towed" in coming["reason"]
+    off_street = server.assemble(34.20, -118.40, at("2026-12-08T14:00"))
+    assert off_street["redflag"]["in_zone"] is False and "redflag" not in {g["id"] for g in off_street["gaps"]}
+finally:
+    redflag.set_status_for_tests(None)
+plain = sqlite3.connect("plain.db")
+plain.execute("CREATE TABLE meters(id,lat,lng,address,rules)")
+plain.execute("INSERT INTO meters VALUES('P',34.0,-118.2,'PLAIN ST','[]')")
+plain.commit()
+plain.close()
+server.DB = "plain.db"
+missing_map = server.assemble(34.0, -118.2, at("2026-12-08T14:00"))
+assert any(g["id"] == "redflag" for g in missing_map["gaps"]) and missing_map["redflag"]["in_zone"] is False
+assert ingest.express_park_note(34.1016, -118.3387, "HOLLYWOOD BLVD", at("2026-10-23T14:00")) == ""
+note = ingest.express_park_note(34.1016, -118.3387, "HOLLYWOOD BLVD", at("2026-12-08T14:00"))
+assert "December 1, 2026" in note and "Hollywood" in note and "meter screen" in note
+assert ingest.express_park_note(34.20, -118.50, "SOME ST", at("2026-12-08T14:00")) == ""
+ics60 = alarms.build_ics("deadline", at("2026-12-08T16:00"), "Move your car", "2-hour meter")
+assert "TRIGGER:-PT60M" in ics60 and "TRIGGER:-PT15M" in ics60 and "TRIGGER:-PT5M" in ics60 and "TRIGGER:PT0S" in ics60
+saved_keys = {name: os.environ.pop(name, None) for name in ("VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT")}
+try:
+    missing_keys = alarms.push_missing()
+    assert missing_keys == ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT"]
+finally:
+    for name, value in saved_keys.items():
+        if value is not None:
+            os.environ[name] = value
+
 import shutil
 shutil.rmtree(signread.PHOTO_DIR, ignore_errors=True)
 os.remove("test.db")
@@ -669,6 +776,7 @@ for name in ("test-sessions.db", "test-sessions.db-wal", "test-sessions.db-shm",
              "test-alerts.db", "test-alerts.db-wal", "test-alerts.db-shm",
              "test-reports.db", "test-reports.db-wal", "test-reports.db-shm", "nearby.db", "gladys.db",
              "bus.db", "test-bus-sessions.db", "test-bus-sessions.db-wal", "test-bus-sessions.db-shm",
-             "test-carpay.db", "test-carpay.db-wal", "test-carpay.db-shm", "fallback.db"):
+             "test-carpay.db", "test-carpay.db-wal", "test-carpay.db-shm", "fallback.db",
+             "redflag.db", "plain.db"):
     if os.path.exists(name): os.remove(name)
 print("all tests passed")
