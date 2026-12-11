@@ -10,7 +10,7 @@ POST /push/subscribe  {"subscription","park_id"}
 
 Run:  python server.py   (port from $PORT, default 8080)
 """
-import json, math, os, re, sqlite3, threading, urllib.request
+import json, math, os, re, sqlite3, threading, time, urllib.request
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urlparse, parse_qs
@@ -23,16 +23,18 @@ import parkdetect
 import redflag
 import signread
 import tickets
-from ingest import DB as DATA_DB, EXPRESS_PARK_URL, express_park_note
+from ingest import DB as DATA_DB, EXPRESS_PARK_URL, POSTED_SWEEP, POSTED_SWEEP_FIELDS, express_park_note
 from rules import (Rule, WEEKDAYS, address_side, answer, apply_curb_side, apply_sign, clock_label,
-                   holiday_calendar, parse_days, permit_covers, rule_from_json, to_dict)
+                   dated_clock, deadline_label, describe_sweep, holiday_calendar, next_sweep,
+                   parse_days, permit_covers, rule_from_json, rule_topic, to_dict)
 from signparse import sign_conflicts
 
 DB = os.environ.get("PARKING_DB", DATA_DB)
 TZ = ZoneInfo("America/Los_Angeles")
 ROOT = os.path.dirname(os.path.abspath(__file__))
-COVERAGE = ("Uses LADOT meter locations, rates, and time limits; posted sweeping areas that include "
-            "days and hours; major-street sweeping areas; and permit-district boundaries. "
+COVERAGE = ("Uses LADOT meter locations, rates, and time limits; posted sweeping areas with "
+            "days, hours, and the week of the month; and permit-district boundaries. "
+            "A live sweeping lookup runs for each spot, and the copy loaded at build time is the fallback. "
             "Meter hours, tow-away zones, and red curbs are not in those feeds. "
             "A mapped bus lane or DASH stop is a camera warning, not a change to the yes or no answer. "
             "City-owned lots are listed so you can open a reservation search. This app does not sell parking. "
@@ -120,15 +122,58 @@ def clock_span(text):
         return int(h[0][0]) * 60 + int(h[0][1]), int(h[1][0]) * 60 + int(h[1][1])
     return None
 
-def _sweep_side(props):
-    raw = str(props.get("Odd_Even") or props.get("odd_even") or props.get("side") or "").strip().lower()
-    if raw in ("odd", "even", "left", "right"):
-        return raw
-    return ""
+def _week_numbers(text):
+    found = []
+    for part in re.split(r"[,&/]|\band\b", str(text or "").lower()):
+        token = part.strip(" .")
+        token = re.sub(r"(st|nd|rd|th)$", "", token).strip()
+        if token.isdigit():
+            n = int(token)
+            if 1 <= n <= 5 and n not in found:
+                found.append(n)
+    return found
+
+
+def parse_sweep_weeks(props):
+    """Weeks of the month for one posted route.
+
+    Odd is the 1st and 3rd weeks. Even is the 2nd and 4th. A 5th week is not swept
+    unless the route itself says Weekly. None means the row did not name a week,
+    so the window applies every week (older rows and signs).
+    """
+    raw = str(props.get("Weeks") or props.get("weeks") or "").strip().lower()
+    numbered = str(props.get("Weeks_Number") or props.get("weeks_number") or "").strip().lower()
+    odd = str(props.get("Odd_Even") or props.get("odd_even") or "").strip().lower()
+    text = raw or numbered
+    if text in ("weekly", "every week", "all weeks"):
+        return [1, 2, 3, 4, 5]
+    found = _week_numbers(text)
+    if found:
+        return found
+    if odd == "odd":
+        return [1, 3]
+    if odd == "even":
+        return [2, 4]
+    if odd == "weekly":
+        return [1, 2, 3, 4, 5]
+    return None
+
+
+def _sweep_rule(days, start, end, label, source, props):
+    bounds = str(props.get("Boundaries") or props.get("boundaries") or "").strip()
+    warn = "Sweeping: both days count as no parking. The city map does not say which curb. Check the sign."
+    if bounds:
+        warn += " " + bounds + "."
+    return [Rule("no", list(days), start, end, label, source=source, confidence="low",
+                 skip_holidays=True, also_sweep_holidays=True, topic="sweep",
+                 weeks=parse_sweep_weeks(props))], warn
 
 
 def sweep_from_props(props):
-    """Return (rules, warning). Hours are attached only when the data actually has them."""
+    """Return (rules, warning). Hours are attached only when the data actually has them.
+
+    Odd_Even is the week of the month, not a curb side. Both posted days stay in force.
+    """
     posted_time = props.get("Posted_Time") or props.get("posted_time") or ""
     day_text = props.get("Day_Short") or props.get("Posted_Day") or ""
     if posted_time and day_text:
@@ -137,23 +182,17 @@ def sweep_from_props(props):
         if days and span and span[0] != span[1]:
             route = str(props.get("Route") or props.get("route") or "").strip()
             label = "Street sweeping" + (f" ({route})" if route else "")
-            bounds = str(props.get("Boundaries") or props.get("boundaries") or "").strip()
-            warn = "Sweeping area, not one curb side."
-            if bounds:
-                warn += " " + bounds + "."
-            warn += " Check the sign."
-            return [Rule("no", days, span[0], span[1], label,
-                         source="Posted street sweeping areas", confidence="low", skip_holidays=True,
-                         also_sweep_holidays=True, topic="sweep", side=_sweep_side(props))], warn
+            return _sweep_rule(days, span[0], span[1], label, "Posted street sweeping areas", props)
     posted = props.get("posted_times") or []
     if posted:
         rules = []
+        weeks = parse_sweep_weeks(props)
         for w in posted:
             rules.append(Rule(
                 "no", list(w["days"]), int(w["start"]), int(w["end"]), "Street sweeping (check the sign)",
                 source="Posted sweeping routes", confidence="low", skip_holidays=True,
-                also_sweep_holidays=True, topic="sweep"))
-        return rules, "Sweeping hours were matched by route id. The map is an area, not one curb, so check the sign."
+                also_sweep_holidays=True, topic="sweep", weeks=weeks))
+        return rules, "Sweeping: both days count as no parking. The city map does not say which curb. Check the sign."
     days = parse_days(props.get("Day") or props.get("day") or "")
     if not days:
         legacy = sweep_day(props)
@@ -161,13 +200,78 @@ def sweep_from_props(props):
     blob = " ".join(str(v) for v in props.values() if not isinstance(v, (dict, list))).lower()
     span = clock_span(blob) if days else None
     if days and span and span[0] != span[1]:
-        return [Rule("no", days, span[0], span[1], "Street sweeping (check the sign)",
-                     source="Posted sweeping routes", confidence="low", skip_holidays=True,
-                     also_sweep_holidays=True, topic="sweep")], None
+        return _sweep_rule(days, span[0], span[1], "Street sweeping (check the sign)", "Posted sweeping routes", props)
     if days:
         names = " and ".join(WEEKDAYS[d] for d in days)
         return [], f"This major-street area is swept on {names}, but the city map has no hours for this segment. Check the sign."
     return [], None
+
+
+_SWEEP_CACHE = {}
+_SWEEP_LOCK = threading.Lock()
+SWEEP_CACHE_SECONDS = 6 * 60 * 60
+SWEEP_TIMEOUT = 4
+
+
+def live_sweep_enabled():
+    return os.environ.get("PARK_LIVE_SWEEP", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _fetch_live_sweep(lat, lng):
+    """Point-in-polygon query. Raises on timeout, HTTP failure, or a layer error."""
+    geom = json.dumps({"x": lng, "y": lat, "spatialReference": {"wkid": 4326}}, separators=(",", ":"))
+    query = urlencode({
+        "geometry": geom,
+        "geometryType": "esriGeometryPoint",
+        "inSR": "4326",
+        "spatialRel": "esriSpatialRelIntersects",
+        "outFields": POSTED_SWEEP_FIELDS,
+        "returnGeometry": "false",
+        "f": "json",
+    })
+    req = urllib.request.Request(
+        POSTED_SWEEP + "/query?" + query,
+        headers={"User-Agent": "la-parking-app/1.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=SWEEP_TIMEOUT) as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or data.get("error"):
+        raise RuntimeError("sweep layer error")
+    out = []
+    for feat in data.get("features") or []:
+        attrs = feat.get("attributes") if isinstance(feat, dict) else None
+        if isinstance(attrs, dict):
+            out.append(attrs)
+    return out
+
+
+def query_live_sweep(lat, lng):
+    """('ok', props) from the layer, ('off', []) when PARK_LIVE_SWEEP is 0, or ('error', []).
+
+    Successful answers, including an empty route list, are cached for 6 hours.
+    A failure is not cached, so the next check can try again and the build-time copy can answer.
+    """
+    if not live_sweep_enabled():
+        return "off", []
+    try:
+        key = (round(float(lat), 5), round(float(lng), 5))
+    except (TypeError, ValueError):
+        return "error", []
+    now_ts = time.monotonic()
+    with _SWEEP_LOCK:
+        hit = _SWEEP_CACHE.get(key)
+        if hit and hit[0] > now_ts:
+            return "ok", hit[1]
+    try:
+        props = _fetch_live_sweep(lat, lng)
+    except Exception as e:
+        print("Warning: live sweeping lookup failed:", type(e).__name__, flush=True)
+        return "error", []
+    with _SWEEP_LOCK:
+        _SWEEP_CACHE[key] = (now_ts + SWEEP_CACHE_SECONDS, props)
+        if len(_SWEEP_CACHE) > 4000:
+            for stale in [k for k, (exp, _props) in _SWEEP_CACHE.items() if exp <= now_ts]:
+                _SWEEP_CACHE.pop(stale, None)
+    return "ok", props
 
 def geocode(addr):
     """Free US Census geocoder. Returns (lat, lng, matched address) or None."""
@@ -181,26 +285,89 @@ def geocode(addr):
     if m:
         return float(m[0]["coordinates"]["y"]), float(m[0]["coordinates"]["x"]), m[0]["matchedAddress"]
 
+def _rules_from_sweep_props(prop_list):
+    """Turn posted-route property dicts into rules and warnings."""
+    rules, warnings, bare = [], [], []
+    seen = set()
+    for props in prop_list or []:
+        if not isinstance(props, dict):
+            continue
+        found, warn = sweep_from_props(props)
+        for r in found:
+            key = (tuple(r.days), r.start, r.end, r.label, tuple(r.weeks or []))
+            if key not in seen:
+                seen.add(key)
+                rules.append(r)
+        if not warn or warn in warnings:
+            continue
+        if found:
+            warnings.append(warn)
+        else:
+            bare.append(warn)
+    return rules, warnings, bare
+
+
+def _fallback_sweep_props(db, lat, lng):
+    """(True, props) from the build-time table, or (False, []) when that table cannot be read."""
+    try:
+        rows = db.execute(
+            "SELECT props,geom FROM sweep WHERE ? BETWEEN minlat AND maxlat AND ? BETWEEN minlng AND maxlng",
+            (lat, lng)).fetchall()
+    except sqlite3.OperationalError:
+        return False, []
+    props = []
+    for raw, geom in rows:
+        try:
+            g = json.loads(geom)
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if g.get("type") in ("Polygon", "MultiPolygon"):
+            hit = inside(lng, lat, g)
+        elif g.get("type") in ("LineString", "MultiLineString"):
+            hit = near(lng, lat, g)
+        else:
+            hit = False
+        if hit and isinstance(parsed, dict):
+            props.append(parsed)
+    return True, props
+
+
 def find_spot(lat, lng, radius=40):
-    """Nearest meter (the curb segment), sweeping areas, and a permit district."""
+    """Nearest meter (the curb segment), sweeping areas, and a permit district.
+
+    Sweeping prefers a live ArcGIS query. The table written by ingest.py is the fallback.
+    sweep_lookup is 'live', 'fallback', or 'missing'.
+    """
     rules, address, conf, warnings = [], None, "low", []
     distance_m = space_id = None
     meter_used = False
     permit_district = None
+    live_mode, live_props = query_live_sweep(lat, lng)
+    sweep_lookup = "missing"
     try:
         db = sqlite3.connect(DB)
     except sqlite3.Error as e:
-        return _empty_spot([f"Parking data could not be opened ({e})."])
+        spot = _empty_spot([f"Parking data could not be opened ({e})."], "live" if live_mode == "ok" else "missing")
+        if live_mode == "ok":
+            live_rules, live_warnings, _bare = _rules_from_sweep_props(live_props)
+            spot["rules"] = live_rules
+            spot["warnings"] = list(spot["warnings"]) + live_warnings
+        return spot
     try:
         box = 300 / 111000
+        rows = []
         try:
-            rows = db.execute(
-                "SELECT lat,lng,address,rules,id FROM meters WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
-                (lat - box, lat + box, lng - box, lng + box)).fetchall()
+            try:
+                rows = db.execute(
+                    "SELECT lat,lng,address,rules,id FROM meters WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
+                    (lat - box, lat + box, lng - box, lng + box)).fetchall()
+            except sqlite3.OperationalError:
+                rows = db.execute(
+                    "SELECT lat,lng,address,rules,NULL FROM meters WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
+                    (lat - box, lat + box, lng - box, lng + box)).fetchall()
         except sqlite3.OperationalError:
-            rows = db.execute(
-                "SELECT lat,lng,address,rules,NULL FROM meters WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
-                (lat - box, lat + box, lng - box, lng + box)).fetchall()
+            warnings.append("Parking data is not loaded on the server yet.")
         if rows:
             best = min(rows, key=lambda r: dist(lat, lng, r[0], r[1]))
             distance_m = int(round(dist(lat, lng, best[0], best[1])))
@@ -210,30 +377,17 @@ def find_spot(lat, lng, radius=40):
                 address, conf, meter_used = best[2], "high" if rules else "low", True
             elif distance_m <= 300:
                 warnings.append(f"The nearest meter is {distance_m} m away ({best[2] or 'unknown block'}), so its time limit was not applied to this curb.")
-        seen = set()
-        bare_sweep = []
-        try:
-            sweep_rows = db.execute(
-                "SELECT props,geom FROM sweep WHERE ? BETWEEN minlat AND maxlat AND ? BETWEEN minlng AND maxlng",
-                (lat, lng))
-        except sqlite3.OperationalError:
-            sweep_rows = []
-        for props, geom in sweep_rows:
-            g = json.loads(geom)
-            if not (inside(lng, lat, g) if g["type"] in ("Polygon", "MultiPolygon") else near(lng, lat, g)):
-                continue
-            found, warn = sweep_from_props(json.loads(props))
-            for r in found:
-                key = (tuple(r.days), r.start, r.end, r.label)
-                if key not in seen:
-                    seen.add(key)
-                    rules.append(r)
-            if not warn or warn in warnings:
-                continue
-            if found and len([w for w in warnings if "swept" in w or "Sweeping" in w]) < 3:
+        if live_mode == "ok":
+            sweep_props = live_props
+            sweep_lookup = "live"
+        else:
+            loaded, sweep_props = _fallback_sweep_props(db, lat, lng)
+            sweep_lookup = "fallback" if loaded else "missing"
+        sweep_rules, sweep_warnings, bare_sweep = _rules_from_sweep_props(sweep_props)
+        rules.extend(sweep_rules)
+        for warn in sweep_warnings:
+            if warn not in warnings and len([w for w in warnings if "swept" in w or "Sweeping" in w]) < 3:
                 warnings.append(warn)
-            elif not found:
-                bare_sweep.append(warn)
         if bare_sweep and not any(r.topic == "sweep" for r in rules):
             for warn in bare_sweep:
                 if warn not in warnings and len([w for w in warnings if "swept" in w or "Sweeping" in w]) < 3:
@@ -260,11 +414,12 @@ def find_spot(lat, lng, radius=40):
     return {"rules": rules, "address": address, "confidence": conf if rules else "none", "warnings": warnings,
             "distance_m": distance_m if meter_used else distance_m, "meter_used": meter_used,
             "space_id": space_id if meter_used else None, "segment": address,
-            "permit_district": permit_district}
+            "permit_district": permit_district, "sweep_lookup": sweep_lookup}
 
-def _empty_spot(warnings):
+def _empty_spot(warnings, sweep_lookup="missing"):
     return {"rules": [], "address": None, "confidence": "none", "warnings": warnings,
-            "distance_m": None, "meter_used": False, "space_id": None, "segment": None, "permit_district": None}
+            "distance_m": None, "meter_used": False, "space_id": None, "segment": None,
+            "permit_district": None, "sweep_lookup": sweep_lookup}
 
 def bus_at(lat, lng):
     """Bus-lane / DASH-stop warning for this pin. Missing tables stay Unknown and do not raise."""
@@ -342,6 +497,50 @@ def block_spaces(address, lat, lng, limit=8):
     return out[:limit]
 
 
+def _sweep_card(rules, lookup, now, side_note):
+    """Driver-facing sweeping card. lookup is live, fallback, or missing."""
+    sweeps = [r for r in rules if rule_topic(r) == "sweep"]
+    note = "Posted signs always win, and this data can be wrong."
+    if side_note:
+        note += " " + side_note
+    if sweeps:
+        hit = next_sweep(sweeps, now)
+        nxt, nxt_at = None, None
+        if hit:
+            start, end_min, started = hit
+            nxt_at = start.isoformat()
+            if started:
+                h = (end_min // 60) % 12 or 12
+                ap = "AM" if (end_min // 60) % 24 < 12 else "PM"
+                mi = end_min % 60
+                nxt = f"Now, until {h}:{mi:02d} {ap}"
+            else:
+                nxt = dated_clock(start)
+        if not side_note:
+            note += (" The city data does not say which side of the street is swept on which day. "
+                     "Both days count as no parking. Check the sign.")
+        return {"status": "found", "window": describe_sweep(sweeps), "next": nxt, "next_at": nxt_at,
+                "detail": "", "note": note, "lookup": lookup}
+    if lookup == "missing":
+        return {"status": "unknown", "window": "", "next": None, "next_at": None,
+                "detail": "Street sweeping could not be checked. This is not a yes.",
+                "note": note, "lookup": lookup}
+    return {"status": "none", "window": "", "next": None, "next_at": None,
+            "detail": "No posted sweeping route found here. This street can still be swept.",
+            "note": note, "lookup": lookup}
+
+
+def _sweep_gaps(gaps, card):
+    rest = [g for g in (gaps or []) if g.get("id") != "sweep"]
+    if card.get("status") == "found":
+        return rest
+    if card.get("status") == "none":
+        rest.append({"id": "sweep", "text": "No posted sweeping route found here. This street can still be swept."})
+    else:
+        rest.append({"id": "sweep", "text": "Street sweeping could not be checked. This is not a yes."})
+    return rest
+
+
 def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=None, permits=None, curb_side=None):
     spot = find_spot(lat, lng, radius)
     saved_permit = permit_covers(spot.get("permit_district"), permits)
@@ -353,6 +552,25 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
         rules = apply_sign(rules, sign)
     rules, side_note = apply_curb_side(rules, curb_side)
     out = answer(rules, now)
+    sweeping = _sweep_card(rules, spot.get("sweep_lookup") or "missing", now, side_note)
+    if sweeping["status"] == "unknown" and not any(rule_topic(r) == "sweep" for r in rules):
+        if out.get("status") not in ("no", "permit"):
+            move, text = out.get("move_by"), out.get("move_by_text")
+            out["status"] = "unknown"
+            out["answer_word"] = "Unknown"
+            out["can_park"] = None
+            if move and text and text != "Not in the data":
+                out["move_by"] = move
+                out["move_by_text"] = text
+                out["headline"] = "Street sweeping could not be checked, so this is not a yes. Move by " + text + "."
+                if out.get("facts") is not None:
+                    out["facts"]["move_by"] = text
+            else:
+                out["headline"] = "Street sweeping could not be checked. This is not a yes."
+                out["move_by"] = None
+                out["move_by_text"] = "Not in the data"
+                if out.get("facts") is not None:
+                    out["facts"]["move_by"] = "Not in the data"
     if spot["meter_used"] and spot["distance_m"] and spot["distance_m"] > 25:
         spot["warnings"] = list(spot["warnings"]) + [
             f"This meter is {spot['distance_m']} m from the GPS point. Confirm the space number on the meter."]
@@ -364,8 +582,6 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
         warnings.append("Nothing in the city data matches this curb. Read the sign, or the block may be outside Los Angeles.")
     if saved_permit and spot.get("permit_district"):
         warnings.append("Your saved permit matches " + spot["permit_district"] + ", so that permit rule is not applied to you.")
-    if side_note:
-        warnings.append(side_note)
     bus = bus_at(lat, lng)
     if bus.get("alert") and bus.get("warning") and bus["warning"] not in warnings:
         warnings.append(bus["warning"])
@@ -404,9 +620,10 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
         checked_at=now.isoformat(), reports=reports,
         payment=citylinks.payment_options(spot.get("space_id"), lat=lat, lng=lng) if spot.get("meter_used") or lat else citylinks.payment_options(lat=lat, lng=lng),
         saved_permit=saved_permit, curb_side=(curb_side or "").strip().lower(),
-        address_side=address_side(spot.get("address")),
+        sweeping=sweeping, address_side=address_side(spot.get("address")),
         block=block_spaces(spot.get("address"), lat, lng) if spot.get("meter_used") else [],
         bus=bus, redflag=rf)
+    out["gaps"] = _sweep_gaps(out.get("gaps"), sweeping)
     if rate_note and out.get("facts") is not None:
         out["facts"]["meter_note"] = rate_note
     if zone.get("map") != "loaded":
@@ -578,7 +795,7 @@ def parked_message(place, when, now, extra=""):
     elif when <= now + timedelta(minutes=1):
         text = f"Parked at {place}, move now"
     else:
-        text = f"Parked at {place}, move by {clock_label(when)}"
+        text = f"Parked at {place}, move by {deadline_label(when, now)}"
     if extra:
         text += " " + extra
     return text
@@ -657,15 +874,10 @@ def api_carpay(body, authorization):
     return 200, citylinks.car_pay(info.get("zone"), info.get("lat"), info.get("lng"), info.get("park_id"))
 
 
-def _data_missing(warnings):
-    blob = " ".join(warnings or []).lower()
-    return "not loaded" in blob or "could not be opened" in blob
-
-
 def ticket_at(lat, lng, when, citation=""):
     spot = find_spot(lat, lng, 75)
     note = ""
-    if _data_missing(spot.get("warnings")):
+    if spot.get("sweep_lookup") == "missing":
         note = "The city sweeping map is not loaded on the server."
     return tickets.qualify(spot["rules"], when, address=spot.get("address") or "", citation=citation,
                            lat=lat, lng=lng, data_note=note)

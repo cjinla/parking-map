@@ -101,7 +101,7 @@ On a parked session, **Pay / extend** lists LADOT’s payment page, ParkMobile�
 
 Street sweeping sends a louder push 5 minutes before the sweeper, and a siren while the page is open. Pushes repeat until you tap **I moved it**, for the minutes set in Alert times. With the page open, the beep can continue for up to 2 hours.
 
-**Which side did you park on?** keeps odd, even, left, or right. Odd and even sweeping windows in the city data are filtered to that side. Many areas, including downtown DT 2, do not name a side, and the app says so.
+**Which side did you park on?** keeps odd, even, left, or right for your own note. It does not drop a sweeping day. The city feed does not say which curb gets which day, so both posted days count as no parking. Check the sign.
 
 **This block** lists the meter spaces on the same block face. The parked screen has hour and minute wheels, like adding time on a meter. **Pay / extend** is the large button on the parked screen. Type the zone from the meter sticker once. The button saves it and opens a text to **77447** with that zone filled in, plus ParkMobile. The hour and minute wheels still move the alarm when you have added time. This app does not charge a card.
 
@@ -145,6 +145,18 @@ When your pin is on one of those streets:
 - If restrictions are not in effect, you still see that this street is posted.
 - While you are parked on that street, the server checks again about every 10 minutes and sends a push when a Red Flag Day is declared or about to start. The free server has to be awake to send it. Opening the app checks again.
 
+## Street sweeping
+
+The source is StreetsLA’s [Posted Street Sweeping Routes](https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/arcgis/rest/services/Posted_Street_Sweeping_Routes_Update/FeatureServer/0) (no key). `ingest.py` asks for the fields that layer has now: `Route`, `Posted_Time`, `Boundaries`, `Posted_Day`, `Day_Short`, `Day_Number`, `Weeks`, `Weeks_Number`, `Odd_Even`, and `Route_Type`. The old `Day` field is gone. Requesting it makes the query fail, and the build then loads no routes. With the current fields the build loads about 871 posted routes.
+
+`Odd_Even` is the week of the month, not the side of the street. Odd is the 1st and 3rd weeks. Even is the 2nd and 4th. The `Weeks` field is more specific when it is present (`1 & 3`, `2 & 4`, a single week, or `Weekly`). Los Angeles does not sweep a 5th week on the odd/even routes. A route marked Weekly, such as the downtown 1–4 AM areas, still runs every week.
+
+Each spot check also queries that layer for the pin, with a 4 second timeout. A successful answer, including “no route here,” is cached for 6 hours. If the live query fails, the app uses the routes saved at build time. If both are missing, the answer is **Unknown**, never Yes. On a meter the move-by time from the meter stays, and the big word is still Unknown. Set `PARK_LIVE_SWEEP=0` to skip the live query, which is what `python test_backend.py` does.
+
+A street with no posted route says **No posted sweeping route found here**, and that the street can still be swept. The city polygons do not say which curb gets Thursday and which gets Friday, so both days are no parking. The card tells you to check the sign. Posted signs always win, and the data can be wrong.
+
+The card shows the window, for example **Thu & Fri 8–10 AM, 2nd & 4th weeks**, and the next sweep, for example **Fri Dec 11 8:00 AM**. The move-by search looks 40 days ahead, so a sweep in a later week still caps the time. When that deadline is a week or more away, the move-by line includes the date, such as **Thu Dec 17 8:00 AM**. That same time is the “I parked here” countdown, the calendar event, and the 60, 15, and 5 minute web push reminders. The ticket checker names the weeks in the schedule it compares to the citation.
+
 ## Street-sweeping ticket refunds
 
 LADOT has said it is auditing street-sweeping citations and will reimburse paid citations it decides were issued in error. The City Council asked for that review in [council file 24-1219-S1](https://lms.lacity.gov/files/24-1219-S1). **Ticket or tow** explains this and links to LADOT’s contest page, the citation payment page, and the council file.
@@ -157,7 +169,7 @@ LADOT has said it is auditing street-sweeping citations and will reimburse paid 
 
 The answer includes: can you park right now, until when, the time limit, whether there is a meter and the price if known, and allowed vs blocked spans. The move-by time is the earliest of the time limit, a meter deadline, street sweeping, and a tow-away window.
 
-`No` means do not park (or move now if you already did). `Permit` means the district requires a permit unless you tap **I have the permit**. `Unknown` means this curb is not in the city files.
+`No` means do not park (or move now if you already did). `Permit` means the district requires a permit unless you tap **I have the permit**. `Unknown` means this curb is not in the city files, or street sweeping could not be checked. A failed sweeping lookup is never shown as Yes. On a meter, that Unknown answer still keeps the meter’s move-by time.
 
 ## Data sources
 
@@ -166,9 +178,9 @@ Wired to live city files (refreshed when Render builds, via `ingest.py`):
 | Source | What it actually contains | How the app uses it |
 | --- | --- | --- |
 | [LADOT Metered Parking Inventory & Policies](https://data.lacity.org/Transportation/LADOT-Metered-Parking-Inventory-Policies/s49e-q6j2) | Space id, block face, rate type (`FLAT`, `TOD`, `JUMP`), rate range, time limit, coordinates | Nearest meter within 40 m (75 m for a typed address) is the curb segment. Price and time limit are shown. |
-| [Posted street sweeping areas](https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/arcgis/rest/services/Posted_Street_Sweeping_Routes_Update/FeatureServer) | Polygons with a route name, posted day, and posted time. Includes the downtown and Skid Row areas. | If the point is inside an area, that day and time become a no-parking window. The area is not one curb side. |
-| [Posted Street Sweeping Routes](https://data.lacity.org/Transportation/Posted-Street-Sweeping-Routes/krk7-ayq2) | Route id, day (encoded on the route number), start, end, text boundaries. No GPS lines. | Hours are attached only when the route id matches a sweeping area. |
-| [BSS ADAPT major-street sweeping areas](https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/arcgis/rest/services/ADAPT_AMRoutes/FeatureServer) | Polygons, a day field (`Tu`, `Th,F`, …), boundaries text. Usually no hours. | If you are inside an area and no posted time was found, the app names the days. It does not invent a clock time. |
+| [Posted street sweeping routes](https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/arcgis/rest/services/Posted_Street_Sweeping_Routes_Update/FeatureServer/0) | Polygons with route, posted day, posted time, boundaries, and weeks. `Weeks` is `1 & 3`, `2 & 4`, `1`, or `Weekly`. `Odd_Even` is the same idea: Odd is the 1st and 3rd weeks, Even is the 2nd and 4th. It is not a curb side. About 871 posted routes. | Each check queries this layer (4 second timeout, 6 hour cache). The copy loaded by `ingest.py` is the fallback. Both posted days are no-parking. A 5th week is not swept unless the route says Weekly. |
+| [Posted Street Sweeping Routes](https://data.lacity.org/Transportation/Posted-Street-Sweeping-Routes/krk7-ayq2) | Route id, day (encoded on the route number), start, end, text boundaries. No GPS lines. | Hours are attached only when a polygon has a route id and no posted time of its own. |
+| [BSS ADAPT major-street sweeping areas](https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/arcgis/rest/services/ADAPT_AMRoutes/FeatureServer) | Polygons and a day field. Usually no hours. | Loaded with the build. If a point is inside one of these and no posted time was found, the app names the days and does not invent a clock time. |
 | [LADOT preferential parking districts](https://data.lacity.org/dataset/LADOT_PPD/s3st-6nwi) | District polygon and name. No hours. | A warning, not a ban. Many districts still allow a short stay without a permit. |
 | [LADOT holiday exemptions](https://ladotparking.org/parking-meters/parking-restrictions-holiday-parking/) | Which holidays suspend which rules. | See below. |
 | [NavigateLA Bus Priority Lanes (Existing)](https://maps.lacity.org/arcgis/rest/services/Mapping/NavigateLA/MapServer/158) | Centerlines of installed bus-priority lanes, with limits and the hours the city printed (`WB 7:00 AM - 7:00 PM Weekdays`, `At All Times`, and so on). | A warning within about 40 m. Not a yes/no. If this layer does not download, a short labeled list of those corridors is used and everywhere else is Unknown. |
@@ -181,7 +193,7 @@ Meter prices are downloaded from that inventory every time Render builds the app
 
 Meter rows do **not** include operating hours. The feed’s own description mentions hours, but the published columns are space, block, meter type, rate type, rate range, time limit, and coordinates. When hours are missing, the app says so and still offers a cautious “if the meter is running, the time limit ends at …” deadline. It does not pretend every meter runs 8 AM to 8 PM.
 
-Sweeping areas are blocks or corridors, not a curb side. The app says to check the sign.
+Sweeping areas cover a block, not one curb. Both posted days count as no parking. The app says to check the sign.
 
 E 7th St & Gladys Ave (Census match 34.038684, -118.243886, ZIP 90021) is inside three posted areas: DT 2, Monday–Friday 1:00–4:00 AM, Central Ave to Figueroa St / 5th St to 9th St; and Skid Row on Wednesday and Friday, same 1:00–4:00 AM, San Pedro St to Central Ave / 3rd St to 7th St. The nearest meter in the inventory is about 186 m away at 801 Agatha St (2-hour limit, $1.00–$2.50, rate changes by time of day). That limit is not applied at the intersection. No open dataset has a tow-away segment or a red-curb segment for this corner.
 
@@ -215,7 +227,7 @@ These are placeholders. The screen says they are missing and the sign form is ho
 - **Meter hours.** Not in the inventory feed.
 - **Tow-away and rush-hour zones.** No public curb geometry with hours was found. The LADOT “Regulatory Signs” layer is speed limits and turn signs, not parking plates. Do not assume a citywide 7–9 AM tow zone.
 - **Red curbs / painted no-parking.** The layer named “LADOT Red Curb” on the city map server is a painting-program status map (years completed), not curb segments. If the curb is red, do not park.
-- **Which side of the street**, and residential sweeping block by block. Posted routes describe an area in words (“Adams Blvd to Jefferson Blvd”), not a line you can match to a GPS point.
+- **Which side of the street.** Posted routes name both days and the weeks, not which curb is swept on which day. Both days count as no parking. The sign is the side.
 - **“Holidays Enforced”** and the exact permit hours. Those are on the sign.
 - **Real-time meter occupancy.** Not used. This app answers the rule, not whether the space is empty.
 - **Every bus stop in the county.** The warning uses DASH stops plus the city’s bus-priority lanes. A Metro stop that is not a DASH stop can still be illegal to block. The screen says so when the map does not show one.
@@ -252,6 +264,6 @@ Put the three lines in the Render service environment:
 
 ## Rules the evaluator already covers
 
-Weekdays are Monday = 0. A rule with `start > end` runs past midnight. `no` beats `permit` beats `limit` when they overlap. A time limit stops when its own hours end, and the next deadline can be sweeping or a tow window. Tests in `test_backend.py` cover those cases plus sweeping weekdays, holiday observation (including a Saturday holiday’s Friday), Cesar Chavez, the day after Thanksgiving, a red curb that stays in force on July 4, sign entry, the 60 / 15 / 5 / 0 reminders, a bus-lane warning that does not flip the answer to No, an Unknown bus lane when the map is missing, a sweeping ticket that may qualify on a holiday or outside the posted hours, a ticket the schedule does not contradict, garage reservation links, the 77447 pay shortcut, a Red Flag ban only when LAFD says it is in effect, an unknown Red Flag status that is not treated as all clear, and the December 2026 meter-rate note.
+Weekdays are Monday = 0. A rule with `start > end` runs past midnight. `no` beats `permit` beats `limit` when they overlap. A time limit stops when its own hours end, and the next deadline can be sweeping or a tow window. Sweeping rules can name weeks of the month, and the move-by search looks 40 days ahead. Tests in `test_backend.py` cover those cases plus sweeping weekdays and weeks of the month, a 5th week that is not swept, holiday observation (including a Saturday holiday’s Friday), Cesar Chavez, the day after Thanksgiving, a red curb that stays in force on July 4, sign entry, the 60 / 15 / 5 / 0 reminders, a bus-lane warning that does not flip the answer to No, an Unknown bus lane when the map is missing, a sweeping ticket that may qualify on a holiday, the wrong week, or outside the posted hours, a ticket the schedule does not contradict, garage reservation links, the 77447 pay shortcut, a Red Flag ban only when LAFD says it is in effect, an unknown Red Flag status that is not treated as all clear, and the December 2026 meter-rate note. Offline tests set `PARK_LIVE_SWEEP=0`.
 
 Posted signs always override this app. Data may be out of date.

@@ -25,7 +25,10 @@ SWEEP_BASE = "https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/ArcGIS/rest/services
 # Downtown and posted areas, including Skid Row. These polygons carry the posted day and the clock time.
 POSTED_SWEEP = ("https://services1.arcgis.com/PTh9WC0Sf2WS7AAq/ArcGIS/rest/services/"
                 "Posted_Street_Sweeping_Routes_Update/FeatureServer/0")
-POSTED_SWEEP_FIELDS = "Route,Posted_Time,Boundaries,Posted_Day,Day_Short,Route_Type,Day"
+# The layer no longer has a Day column. Asking for it makes the whole query fail
+# and the build loads zero routes. Odd_Even is the week of the month, not a curb.
+POSTED_SWEEP_FIELDS = ("Route,Posted_Time,Boundaries,Posted_Day,Day_Short,Day_Number,"
+                       "Weeks,Weeks_Number,Odd_Even,Route_Type")
 
 def esri_to_geo(f):
     """Esri JSON (rings, paths, or a point) to a GeoJSON-style feature."""

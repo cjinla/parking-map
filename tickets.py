@@ -1,5 +1,5 @@
 """Compare a street-sweeping ticket to this app's schedule. Never a refund decision."""
-from rules import WEEKDAYS, active, holiday_name, rule_topic, sweeping_holiday_name
+from rules import WEEKDAYS, active, holiday_name, rule_topic, sweeping_holiday_name, weeks_phrase
 import citylinks
 
 
@@ -20,9 +20,17 @@ def _window(rule, when):
         "days": _days(rule),
         "start": _hm(rule.start),
         "end": _hm(rule.end),
+        "weeks": weeks_phrase(getattr(rule, "weeks", None)),
         "in_effect": bool(active(rule, when)),
         "on_the_clock": bool(active(rule, when, ignore_holidays=True)),
     }
+
+
+def _span(window):
+    text = window["days"] + " " + window["start"] + "–" + window["end"]
+    if window.get("weeks"):
+        text += ", " + window["weeks"]
+    return text
 
 
 def clean_citation(raw):
@@ -33,7 +41,8 @@ def clean_citation(raw):
 def qualify(rules, when, address="", citation="", lat=None, lng=None, data_note=""):
     """Say whether the ticket may be one LADOT is auditing. Do not decide a refund."""
     citation = clean_citation(citation)
-    sweeps = [r for r in rules or [] if rule_topic(r) == "sweep"]
+    sweeps = sorted((r for r in rules or [] if rule_topic(r) == "sweep"),
+                    key=lambda r: (min(r.days) if r.days else 9, r.start))
     holiday = holiday_name(when.date())
     sweep_holiday = sweeping_holiday_name(when.date())
     suspended = bool(holiday or sweep_holiday)
@@ -45,7 +54,7 @@ def qualify(rules, when, address="", citation="", lat=None, lng=None, data_note=
     except ValueError:
         stamp = when.strftime("%a %b %d, %Y %I:%M %p")
     links = citylinks.sweeping_refund_links()
-    schedule = "; ".join(f"{w['days']} {w['start']}–{w['end']}" for w in windows) or "No sweeping window in the city data for this curb."
+    schedule = "; ".join(_span(w) for w in windows) or "No sweeping window in the city data for this curb."
     if data_note:
         verdict, headline = "unknown", "Sweeping schedule: Unknown"
         detail = (data_note + " This app cannot compare the ticket to a schedule until that data is loaded. "
@@ -68,7 +77,7 @@ def qualify(rules, when, address="", citation="", lat=None, lng=None, data_note=
                   "This is not a decision that LADOT will refund it. The schedule on file: " + schedule + ".")
     else:
         shown = in_effect or on_clock
-        phrase = shown[0]["days"] + " " + shown[0]["start"] + "–" + shown[0]["end"]
+        phrase = _span(shown[0])
         verdict = "no_mismatch_shown"
         headline = "No mismatch in this app’s sweeping schedule. Contest here if the sweeper did not come."
         detail = ("The schedule this app has shows street sweeping then (" + phrase + "). "

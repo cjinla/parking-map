@@ -58,6 +58,7 @@ input,select{width:100%;font:inherit;color:var(--ink);background:var(--card);bor
 .facts b{display:block;margin-top:2px;font-size:1rem}
 .warn{border-left:6px solid var(--limit)}
 .buswarn{border-left:6px solid var(--no)}
+.sweepcard{border-left:6px solid var(--permit);margin-top:10px}
 button.paybig,a.paybig{font-size:1.2rem;padding:20px 14px;min-height:64px}
 .day{margin-top:10px}
 .day h3{margin:0 0 6px;font-size:1rem}
@@ -258,6 +259,7 @@ function show(d, gpsNote){
   if (d.distance_m != null) h += '<p>'+(d.distance_m < 8 ? "You are at this meter." : "About "+esc(d.distance_m)+" m from this meter.")+'</p>';
   if (d.searched) h += '<p>Searched near '+esc(d.searched)+'.</p>';
   h += '</div>';
+  h += sweepCard(d);
   if (d.bus && d.bus.alert) {
     h += '<div class="box buswarn"><p class="eyebrow">Bus lane camera</p><p><b>'+esc(d.bus.headline)+'</b></p><p>'+esc(d.bus.detail)+'</p>';
     if (d.bus.able_url) h += '<a class="btn alt" href="'+esc(d.bus.able_url)+'">LADOT: bus lane cameras</a></div>';
@@ -312,7 +314,10 @@ function show(d, gpsNote){
     if ((busText && w === busText) || (flagText && w === flagText) || (rateText && w === rateText)) return;
     h += '<div class="box warn">'+esc(w)+'</div>';
   });
-  (d.gaps || []).forEach(function(g){h += '<div class="box">'+esc(g.text)+'</div>'});
+  (d.gaps || []).forEach(function(g){
+    if (g.id === "sweep" && d.sweeping) return;
+    h += '<div class="box">'+esc(g.text)+'</div>';
+  });
   if (d.timeline && d.timeline.length){
     h += '<h2>Today and the next days</h2>';
     d.timeline.forEach(function(day){
@@ -937,10 +942,27 @@ function withPermits(url){
   if (side) url += (url.indexOf("?") >= 0 ? "&" : "?") + "side=" + encodeURIComponent(side);
   return url;
 }
+function sweepCard(d){
+  var s = d.sweeping;
+  if (!s) return "";
+  var h = '<div class="box sweepcard"><p class="eyebrow">Street sweeping</p>';
+  if (s.status === "found") {
+    h += '<p><b>'+esc(s.window || "Street sweeping")+'</b></p>';
+    if (s.next) h += '<p>Next sweep '+esc(s.next)+'.</p>';
+  } else if (s.status === "none") {
+    h += '<p><b>No posted sweeping route found here.</b></p><p>This street can still be swept.</p>';
+  } else {
+    h += '<p><b>Unknown</b></p><p>'+esc(s.detail || "Street sweeping could not be checked. This is not a yes.")+'</p>';
+  }
+  if (s.note) h += '<p class="hint">'+esc(s.note)+'</p></div>';
+  else h += '</div>';
+  return h;
+}
 function sidePicker(d){
   var current = savedSide();
-  var hint = d.address_side ? "The nearest block face starts with an " + d.address_side + " number. That is one side of the street, not both." : "The city map usually does not say which curb is swept.";
-  var h = '<div class="box"><p><b>Which side did you park on?</b></p><p class="hint">'+esc(hint)+' Odd and even come from the address. Left and right are from the driver’s seat, facing the direction you parked.</p><div class="chips">';
+  var hint = "The city sweeping map does not say which curb gets which day. Both days count as no parking. Check the sign.";
+  if (d.address_side) hint += " The nearest block face starts with an " + d.address_side + " number.";
+  var h = '<div class="box"><p><b>Which side did you park on?</b></p><p class="hint">'+esc(hint)+' Saving a side does not drop a sweeping day. Left and right are from the driver’s seat, facing the direction you parked.</p><div class="chips">';
   ["odd","even","left","right"].forEach(function(name){
     h += '<button type="button" class="alt" data-side="'+name+'">'+(current===name?"✓ ":"")+name+'</button>';
   });
