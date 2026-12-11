@@ -16,6 +16,8 @@ from datetime import date, datetime, timedelta
 
 RANK = {"no": 3, "permit": 2, "limit": 1}
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+MOVE_HORIZON_DAYS = 40
 _DAY_TOKENS = (
     ("thursday", 3), ("thur", 3), ("thu", 3), ("th", 3),
     ("tuesday", 1), ("tues", 1), ("tue", 1), ("tu", 1),
@@ -44,7 +46,8 @@ class Rule:
     rate: str = ""
     rate_type: str = ""       # FLAT | TOD | JUMP | ""
     topic: str = ""           # meter | sweep | tow | permit | curb | ""
-    side: str = ""            # "" | odd | even | left | right
+    side: str = ""            # "" | odd | even | left | right (signs only; city sweep data has no side)
+    weeks: list = None        # None = every week; [1, 3] or [2, 4] are weeks of the month. No 5th week.
 
 
 def nth_weekday(year, month, weekday, n):
@@ -130,6 +133,142 @@ def holiday_calendar(year):
     return out
 
 
+def week_of_month(d):
+    """1 through 5. Days 1–7 are week 1, and days 29–31 are week 5. LA does not sweep a 5th week."""
+    return (d.day - 1) // 7 + 1
+
+
+def _ampersand(items):
+    items = [item for item in items if item]
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return items[0] + " & " + items[1]
+    return ", ".join(items[:-1]) + " & " + items[-1]
+
+
+def weeks_phrase(weeks):
+    """'2nd & 4th weeks', '1st week', 'every week', or '' when the rule has no week list."""
+    if not weeks:
+        return ""
+    nums = sorted({int(w) for w in weeks})
+    if set(nums) >= {1, 2, 3, 4, 5}:
+        return "every week"
+    suffix = {1: "st", 2: "nd", 3: "rd"}
+    names = []
+    for n in nums:
+        suf = "th" if 10 <= (n % 100) <= 20 else suffix.get(n % 10, "th")
+        names.append(str(n) + suf)
+    return _ampersand(names) + (" week" if len(names) == 1 else " weeks")
+
+
+def _clock_parts(minutes):
+    h24, mi = divmod(int(minutes) % 1440, 60)
+    ap = "AM" if h24 < 12 else "PM"
+    h = h24 % 12 or 12
+    return h, mi, ap
+
+
+def compact_range(start, end):
+    """'8–10 AM' or '8:30 AM–10:30 AM'."""
+    sh, sm, sap = _clock_parts(start)
+    eh, em, eap = _clock_parts(end)
+
+    def num(h, mi):
+        return str(h) if mi == 0 else f"{h}:{mi:02d}"
+
+    if sap == eap:
+        return f"{num(sh, sm)}–{num(eh, em)} {eap}"
+    return f"{num(sh, sm)} {sap}–{num(eh, em)} {eap}"
+
+
+def describe_sweep(rules):
+    """'Thu & Fri 8–10 AM, 2nd & 4th weeks'. Empty when there is no sweeping rule."""
+    groups = {}
+    order = []
+    for r in rules or []:
+        if rule_topic(r) != "sweep":
+            continue
+        key = (r.start, r.end, tuple(sorted({int(w) for w in (r.weeks or [])})))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        for d in r.days:
+            if d not in groups[key]:
+                groups[key].append(d)
+    parts = []
+    for start, end, weeks in order:
+        days = _ampersand(WEEKDAYS[d][:3] for d in sorted(groups[(start, end, weeks)]))
+        phrase = days + " " + compact_range(start, end)
+        named = weeks_phrase(weeks)
+        if named:
+            phrase += ", " + named
+        parts.append(phrase)
+    return "; ".join(parts)
+
+
+def dated_clock(dt):
+    """'Fri Dec 11 8:00 AM'."""
+    h = dt.hour % 12 or 12
+    ap = "AM" if dt.hour < 12 else "PM"
+    return f"{WEEKDAYS[dt.weekday()][:3]} {MONTHS[dt.month - 1]} {dt.day} {h}:{dt.minute:02d} {ap}"
+
+
+def deadline_label(deadline, now):
+    """'Thu 8:00 AM', or 'Thu Dec 17 8:00 AM' when the deadline is about a week out or later.
+
+    Six calendar days is the Dec 11 to Dec 17 case: the next sweep is next week,
+    and the weekday alone is no longer enough.
+    """
+    h = deadline.hour % 12 or 12
+    ap = "AM" if deadline.hour < 12 else "PM"
+    clock = f"{h}:{deadline.minute:02d} {ap}"
+    day = WEEKDAYS[deadline.weekday()][:3]
+    if now is not None and (deadline.date() - now.date()).days >= 6:
+        return f"{day} {MONTHS[deadline.month - 1]} {deadline.day} {clock}"
+    return f"{day} {clock}"
+
+
+def _weeks_ok(r, d):
+    weeks = getattr(r, "weeks", None) or []
+    if not weeks:
+        return True
+    return week_of_month(d) in {int(w) for w in weeks}
+
+
+def next_sweep(rules, dt, days=MOVE_HORIZON_DAYS):
+    """Next posted sweeping window: (start, end_minute, already_started) or None."""
+    best = None
+    current_window = None
+    now_min = dt.hour * 60 + dt.minute
+    for i in range(days + 1):
+        d = dt.date() + timedelta(days=i)
+        for r in rules or []:
+            if rule_topic(r) != "sweep" or d.weekday() not in r.days or not _weeks_ok(r, d):
+                continue
+            if r.skip_holidays and holiday_name(d):
+                continue
+            if r.also_sweep_holidays and sweeping_holiday_name(d):
+                continue
+            if not 0 <= r.start < 1440:
+                continue
+            start = datetime(d.year, d.month, d.day, r.start // 60, r.start % 60, tzinfo=dt.tzinfo)
+            end = r.end if r.start < r.end else 1440
+            if i == 0 and start <= dt and r.start <= now_min < end:
+                if current_window is None or start < current_window[0]:
+                    current_window = (start, end, True)
+                continue
+            if start <= dt:
+                continue
+            if best is None or start < best[0]:
+                best = (start, end, False)
+    if current_window:
+        return current_window
+    return best
+
+
 def address_side(address):
     """Odd or even from a leading house number, or "" when the text has none."""
     m = re.match(r"\s*(\d+)", str(address or ""))
@@ -139,28 +278,16 @@ def address_side(address):
 
 
 def apply_curb_side(rules, choice):
-    """Drop sweeping rules for the other side. Unknown sides stay, with a note."""
-    want = (choice or "").strip().lower()
-    if want not in ("odd", "even", "left", "right"):
+    """Keep every city sweeping window. The feed does not say which curb gets which day."""
+    sweeps = [r for r in rules if rule_topic(r) == "sweep"]
+    if not sweeps:
         return rules, ""
-    kept, dropped, unspecified = [], 0, False
-    for r in rules:
-        have = (getattr(r, "side", "") or "").lower()
-        if rule_topic(r) != "sweep" or not have:
-            if rule_topic(r) == "sweep":
-                unspecified = True
-            kept.append(r)
-            continue
-        same_axis = {have, want} <= {"odd", "even"} or {have, want} <= {"left", "right"}
-        if have == want or not same_axis:
-            kept.append(r)
-        else:
-            dropped += 1
-    if dropped:
-        return kept, "Using the " + want + " side. " + str(dropped) + " sweeping window(s) for the other side were set aside. Check the sign."
-    if unspecified:
-        return kept, "The city map does not name a curb side here. Your " + want + " side choice is saved. Check the sign."
-    return kept, ""
+    note = ("The city data does not say which side of the street is swept on which day. "
+            "Both days count as no parking. Check the sign.")
+    want = (choice or "").strip().lower()
+    if want in ("odd", "even", "left", "right"):
+        note = "Your " + want + " side is saved. " + note
+    return list(rules), note
 
 
 def permit_covers(district, saved):
@@ -235,10 +362,13 @@ def active(r, dt, ignore_holidays=False):
             return False
         if r.also_sweep_holidays and sweeping_holiday_name(dt.date()):
             return False
-    m, d = dt.hour * 60 + dt.minute, dt.weekday()
+    m = dt.hour * 60 + dt.minute
+    today = dt.date()
     if r.start < r.end:
-        return d in r.days and r.start <= m < r.end
-    return (d in r.days and m >= r.start) or ((d - 1) % 7 in r.days and m < r.end)
+        return today.weekday() in r.days and _weeks_ok(r, today) and r.start <= m < r.end
+    prev = today - timedelta(days=1)
+    return ((today.weekday() in r.days and _weeks_ok(r, today) and m >= r.start) or
+            (prev.weekday() in r.days and _weeks_ok(r, prev) and m < r.end))
 
 
 def current(rules, dt, ignore_holidays=False):
@@ -274,7 +404,7 @@ def move_by(rules, dt):
     if cur and cur.limit_min:
         deadline, why = dt + timedelta(minutes=cur.limit_min), f"{cur.label} ends"
     t = dt.replace(second=0, microsecond=0)
-    for _ in range(7 * 24 * 60):          # scan one week, minute by minute
+    for _ in range(MOVE_HORIZON_DAYS * 24 * 60):
         t += timedelta(minutes=1)
         if cur and cur.limit_min and not active(cur, t):
             deadline, why, cur = None, None, None   # meter hours ended: limit no longer applies
@@ -285,13 +415,14 @@ def move_by(rules, dt):
             deadline, why = t, f"{c.label} starts"
             break
     if deadline is None:
-        return {"status": "ok", "headline": "No restrictions this week", "move_by": None}
-    headline = "You can park, but move your car by " + deadline.strftime("%a %I:%M %p").replace(" 0", " ")
+        return {"status": "ok", "headline": "No restrictions in the next 40 days", "move_by": None}
+    label = deadline_label(deadline, dt)
+    headline = "You can park, but move your car by " + label
     out = {"status": "limit" if cur else "ok", "headline": headline,
            "move_by": deadline.isoformat(), "reason": why}
     if cur and cur.limit_min and not cur.hours_known and why and why.endswith("ends"):
         out["headline"] = ("If the meter is in operation, move your car by "
-                           + deadline.strftime("%a %I:%M %p").replace(" 0", " ") + ". Check the sign for hours.")
+                           + label + ". Check the sign for hours.")
         out["hours_known"] = False
     return out
 
@@ -425,7 +556,7 @@ def answer(rules, dt, days=4):
         word, can, move_text = "Unknown", None, "Not in the data"
     else:
         word, can = "Yes", True
-        move_text = clock_label(datetime.fromisoformat(base["move_by"])) if base.get("move_by") else "Not in the data"
+        move_text = deadline_label(datetime.fromisoformat(base["move_by"]), dt) if base.get("move_by") else "Not in the data"
     limits = [r for r in rules if r.kind == "limit"]
     if cur and cur.kind == "limit" and cur.limit_min:
         phrase = limit_phrase(cur.limit_min)

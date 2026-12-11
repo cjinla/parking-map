@@ -1,5 +1,6 @@
 """Offline test: builds a tiny database by hand and checks the answers."""
 import base64, json, sqlite3, os
+os.environ["PARK_LIVE_SWEEP"] = "0"
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import ingest
@@ -490,11 +491,11 @@ assert address_side("801 AGATHA ST") == "odd" and address_side("800 AGATHA ST") 
 odd = Rule("no", [0], 60, 240, "odd sweep", topic="sweep", side="odd")
 even = Rule("no", [2], 60, 240, "even sweep", topic="sweep", side="even")
 kept, note = apply_curb_side([odd, even], "odd")
-assert [r.side for r in kept] == ["odd"] and "other side" in note
+assert [r.label for r in kept] == ["odd sweep", "even sweep"] and "both days" in note.lower() and "check the sign" in note.lower()
 plain, unspecified = apply_curb_side([Rule("no", [0], 60, 240, "area", topic="sweep")], "left")
-assert len(plain) == 1 and "does not name" in unspecified
+assert len(plain) == 1 and "both days" in unspecified.lower() and "saved" in unspecified.lower()
 sided, _warn = server.sweep_from_props({"Posted_Time": "1 am - 4 am", "Day_Short": "Wed", "Odd_Even": "odd", "Route": "Skid Row W"})
-assert sided[0].side == "odd"
+assert sided[0].side == "" and sided[0].weeks == [1, 3]
 sweep_five = alarms.alert_content("5", "E 7TH ST", "Street sweeping (DT 2)", "abc")
 assert sweep_five["title"] == "Street sweeping in 5 minutes" and sweep_five["level"] == "loud" and sweep_five["urgent"] is True
 meter_five = alarms.alert_content("5", "E 7TH ST", "2-hour meter ends", "abc")
@@ -710,6 +711,7 @@ assert redflag.notify([{"id": "park1", "street": "MULHOLLAND DR", "endpoint": "h
 flag_line = {"type": "LineString", "coordinates": [[-118.401, 34.120], [-118.399, 34.120]]}
 fdb = sqlite3.connect("redflag.db")
 fdb.executescript("""CREATE TABLE meters(id,lat,lng,address,rules);
+  CREATE TABLE sweep(id,props,geom,minlat,maxlat,minlng,maxlng);
   CREATE TABLE redflag(id,street,geom,minlat,maxlat,minlng,maxlng,source);
   CREATE TABLE coverage(kind,status,source,note);""")
 fdb.execute("INSERT INTO meters VALUES('F1',34.12,-118.40,'MULHOLLAND DR',?)", (json.dumps([{
@@ -769,6 +771,162 @@ finally:
         if value is not None:
             os.environ[name] = value
 
+# Posted sweeping weeks. Odd/Even is the week of the month, and a 5th week is not swept.
+from rules import (describe_sweep, next_sweep, week_of_month, weeks_phrase, deadline_label)
+assert "Day" not in ingest.POSTED_SWEEP_FIELDS.split(",")
+assert "Weeks" in ingest.POSTED_SWEEP_FIELDS and "Odd_Even" in ingest.POSTED_SWEEP_FIELDS
+assert week_of_month(date(2026, 12, 11)) == 2 and week_of_month(date(2026, 12, 17)) == 3
+assert week_of_month(date(2026, 4, 30)) == 5
+assert weeks_phrase([2, 4]) == "2nd & 4th weeks" and weeks_phrase([1, 3]) == "1st & 3rd weeks"
+assert weeks_phrase([1, 2, 3, 4, 5]) == "every week" and weeks_phrase(None) == ""
+echo_rules = [
+    Rule("no", [3], 8*60, 10*60, "Street sweeping", topic="sweep", weeks=[2, 4],
+         skip_holidays=True, also_sweep_holidays=True),
+    Rule("no", [4], 8*60, 10*60, "Street sweeping", topic="sweep", weeks=[2, 4],
+         skip_holidays=True, also_sweep_holidays=True),
+]
+assert describe_sweep(echo_rules) == "Thu & Fri 8–10 AM, 2nd & 4th weeks"
+echo_now = at("2026-12-11T07:00")
+echo_ans = answer(echo_rules, echo_now)
+assert echo_ans["can_park"] is True and echo_ans["move_by"].startswith("2026-12-11T08:00"), echo_ans
+assert next_sweep(echo_rules, echo_now)[0].isoformat().startswith("2026-12-11T08:00")
+assert answer(echo_rules, at("2026-12-11T08:30"))["status"] == "no"
+assert answer(echo_rules, at("2026-12-17T08:30"))["status"] != "no"  # 3rd week, not even
+assert answer(echo_rules, at("2026-04-30T08:30"))["status"] != "no"  # 5th Thursday
+jumped = answer(echo_rules, at("2026-04-24T11:00"))
+assert jumped["move_by"].startswith("2026-05-08T08:00"), jumped  # next even Friday; May 8 is week 2
+assert "May 8" in jumped["move_by_text"] and "8:00 AM" in jumped["move_by_text"]
+holiday_skip = move_by(echo_rules, at("2026-12-24T11:00"))
+assert holiday_skip["move_by"].startswith("2027-01-08T08:00"), holiday_skip  # Dec 25 is Christmas
+glen_rules = [
+    Rule("no", [3], 8*60, 10*60, "Street sweeping", topic="sweep", weeks=[1, 3],
+         skip_holidays=True, also_sweep_holidays=True),
+    Rule("no", [4], 8*60, 10*60, "Street sweeping", topic="sweep", weeks=[1, 3],
+         skip_holidays=True, also_sweep_holidays=True),
+]
+glen_ans = answer(glen_rules, echo_now)
+assert glen_ans["move_by"].startswith("2026-12-17T08:00"), glen_ans
+assert glen_ans["move_by_text"] == "Thu Dec 17 8:00 AM", glen_ans
+assert deadline_label(at("2026-12-16T08:00"), echo_now) == "Wed 8:00 AM"
+thu_row, thu_warn = server.sweep_from_props({
+    "Route": "5P223 Th", "Posted_Time": "8 am - 10 am", "Day_Short": "Thu",
+    "Weeks": "2 & 4", "Weeks_Number": "2nd & 4th", "Odd_Even": "Even",
+    "Boundaries": "Altivo Way to Sunset Bl",
+})
+fri_row, _fri_warn = server.sweep_from_props({
+    "Route": "5P223 F", "Posted_Time": "8 am - 10 am", "Day_Short": "Fri",
+    "Weeks": "2 & 4", "Odd_Even": "Even",
+})
+assert thu_row[0].days == [3] and thu_row[0].start == 480 and thu_row[0].end == 600
+assert thu_row[0].weeks == [2, 4] and thu_row[0].side == "" and "check the sign" in thu_warn.lower()
+assert describe_sweep(thu_row + fri_row) == "Thu & Fri 8–10 AM, 2nd & 4th weeks"
+weekly_row, _weekly_warn = server.sweep_from_props({
+    "Route": "DT 2", "Posted_Time": "1 am - 4 am", "Weeks": "Weekly", "Odd_Even": "Weekly",
+    "Day_Short": "Mon, Tue, Wed, Thu, & Fri",
+})
+assert weekly_row[0].weeks == [1, 2, 3, 4, 5] and weekly_row[0].days == [0, 1, 2, 3, 4]
+first_only, _ = server.sweep_from_props({
+    "Posted_Time": "8 am - 10 am", "Day_Short": "Fri", "Weeks": "1", "Odd_Even": "Odd",
+})
+assert first_only[0].weeks == [1]
+on_week = tickets.qualify(echo_rules, at("2026-12-10T09:00"), address="ECHO PARK AVE")
+assert on_week["verdict"] == "no_mismatch_shown" and "2nd & 4th weeks" in on_week["schedule"], on_week
+off_week = tickets.qualify(echo_rules, at("2026-12-17T09:00"), address="ECHO PARK AVE")
+assert off_week["verdict"] == "may_qualify" and "2nd & 4th weeks" in off_week["schedule"]
+
+# Build-time polygons, with the live query switched off.
+sweepdb = sqlite3.connect("sweepcard.db")
+sweepdb.executescript("""
+  CREATE TABLE meters(id,lat,lng,address,rules);
+  CREATE TABLE sweep(id,props,geom,minlat,maxlat,minlng,maxlng);
+""")
+card_geom = _box(34.08, -118.26, 0.01)
+card_pts = card_geom["coordinates"][0]
+for i, props in enumerate((
+        {"Route": "5P223 Th", "Posted_Time": "8 am - 10 am", "Day_Short": "Thu",
+         "Weeks": "2 & 4", "Odd_Even": "Even", "Boundaries": "Altivo Way to Sunset Bl"},
+        {"Route": "5P223 F", "Posted_Time": "8 am - 10 am", "Day_Short": "Fri",
+         "Weeks": "2 & 4", "Odd_Even": "Even", "Boundaries": "Altivo Way to Sunset Bl"})):
+    sweepdb.execute("INSERT INTO sweep VALUES(?,?,?,?,?,?,?)", (
+        i, json.dumps(props), json.dumps(card_geom),
+        min(p[1] for p in card_pts), max(p[1] for p in card_pts),
+        min(p[0] for p in card_pts), max(p[0] for p in card_pts)))
+sweepdb.commit()
+sweepdb.close()
+server.DB = "sweepcard.db"
+posted = server.assemble(34.08, -118.26, echo_now)
+assert posted["sweeping"]["status"] == "found", posted.get("sweeping")
+assert posted["sweeping"]["window"] == "Thu & Fri 8–10 AM, 2nd & 4th weeks", posted["sweeping"]
+assert posted["sweeping"]["next"] == "Fri Dec 11 8:00 AM", posted["sweeping"]
+assert "Posted signs always win" in posted["sweeping"]["note"] and "wrong" in posted["sweeping"]["note"]
+assert posted["answer_word"] == "Yes" and posted["move_by"].startswith("2026-12-11T08:00")
+kept_side = server.assemble(34.08, -118.26, echo_now, curb_side="odd")
+assert kept_side["sweeping"]["window"] == posted["sweeping"]["window"]
+assert "both days" in kept_side["sweeping"]["note"].lower()
+bare = server.assemble(34.20, -118.50, echo_now)
+assert bare["sweeping"]["status"] == "none", bare.get("sweeping")
+assert bare["sweeping"]["detail"] == "No posted sweeping route found here. This street can still be swept."
+alarms.SESSION_DB = "test-sweep-park.db"
+for name in ("test-sweep-park.db", "test-sweep-park.db-wal", "test-sweep-park.db-shm"):
+    if os.path.exists(name): os.remove(name)
+sweep_saved = server.park(34.08, -118.26, at("2026-12-10T12:00"))
+assert sweep_saved["move_by"].startswith("2026-12-11T08:00"), sweep_saved
+sweep_kinds = [item["kind"] for item in sweep_saved["reminders"]]
+assert "60" in sweep_kinds and "15" in sweep_kinds and "5" in sweep_kinds, sweep_kinds
+assert any(item["kind"] == "5" and item["level"] == "loud" for item in sweep_saved["reminders"])
+sweep_ics = alarms.build_ics(sweep_saved["id"], datetime.fromisoformat(sweep_saved["move_by"]),
+                             "Move your car", sweep_saved["reason"])
+assert "DTSTART:20261211T160000Z" in sweep_ics and "TRIGGER:-PT60M" in sweep_ics
+assert "TRIGGER:-PT15M" in sweep_ics and "TRIGGER:-PT5M" in sweep_ics
+
+# A meter with no sweeping table and no live lookup stays Unknown, and keeps the meter deadline.
+meterdb = sqlite3.connect("meteronly.db")
+meterdb.execute("CREATE TABLE meters(id,lat,lng,address,rules)")
+meterdb.execute("INSERT INTO meters VALUES('1',34.1,-118.3,'METER ST',?)", (json.dumps([{
+    "kind": "limit", "days": list(range(7)), "start": 8*60, "end": 18*60, "label": "2-hour meter",
+    "limit_min": 120, "hours_known": True, "topic": "meter", "skip_holidays": True}]),))
+meterdb.commit()
+meterdb.close()
+server.DB = "meteronly.db"
+missed = server.assemble(34.1, -118.3, at("2026-12-11T09:00"))
+assert missed["answer_word"] == "Unknown" and missed["can_park"] is None, missed
+assert missed["move_by"].startswith("2026-12-11T11:00"), missed
+assert missed["sweeping"]["status"] == "unknown"
+
+# Live query: empty beats the fallback, an error uses the fallback, and a hit is cached for 6 hours.
+assert server.SWEEP_TIMEOUT == 4 and server.SWEEP_CACHE_SECONDS == 6 * 60 * 60
+original_fetch = server._fetch_live_sweep
+os.environ["PARK_LIVE_SWEEP"] = "1"
+server.DB = "sweepcard.db"
+try:
+    server._SWEEP_CACHE.clear()
+    server._fetch_live_sweep = lambda lat, lng: []
+    no_live = server.assemble(34.08, -118.26, echo_now)
+    assert no_live["sweeping"]["status"] == "none" and not any(r.get("topic") == "sweep" for r in no_live["rules"])
+    server._SWEEP_CACHE.clear()
+    def _down(lat, lng):
+        raise TimeoutError("timed out")
+    server._fetch_live_sweep = _down
+    fell_back = server.assemble(34.08, -118.26, echo_now)
+    assert fell_back["sweeping"]["status"] == "found" and "2nd & 4th" in fell_back["sweeping"]["window"], fell_back["sweeping"]
+    calls = {"n": 0}
+    def _count(lat, lng):
+        calls["n"] += 1
+        return [{"Route": "7P323 Th", "Posted_Time": "8 am - 10 am", "Day_Short": "Thu",
+                 "Weeks": "1 & 3", "Odd_Even": "Odd", "Boundaries": "Glendale Bl"}]
+    server._fetch_live_sweep = _count
+    server._SWEEP_CACHE.clear()
+    live_hit = server.assemble(34.1148, -118.2639, echo_now)
+    again = server.assemble(34.1148, -118.2639, echo_now)
+    assert calls["n"] == 1, calls
+    assert live_hit["sweeping"]["window"] == "Thu 8–10 AM, 1st & 3rd weeks", live_hit["sweeping"]
+    assert live_hit["sweeping"]["next"] == "Thu Dec 17 8:00 AM", live_hit["sweeping"]
+    assert again["sweeping"]["next"] == live_hit["sweeping"]["next"]
+finally:
+    server._fetch_live_sweep = original_fetch
+    server._SWEEP_CACHE.clear()
+    os.environ["PARK_LIVE_SWEEP"] = "0"
+
 import shutil
 shutil.rmtree(signread.PHOTO_DIR, ignore_errors=True)
 os.remove("test.db")
@@ -777,6 +935,7 @@ for name in ("test-sessions.db", "test-sessions.db-wal", "test-sessions.db-shm",
              "test-reports.db", "test-reports.db-wal", "test-reports.db-shm", "nearby.db", "gladys.db",
              "bus.db", "test-bus-sessions.db", "test-bus-sessions.db-wal", "test-bus-sessions.db-shm",
              "test-carpay.db", "test-carpay.db-wal", "test-carpay.db-shm", "fallback.db",
-             "redflag.db", "plain.db"):
+             "redflag.db", "plain.db", "sweepcard.db", "meteronly.db",
+             "test-sweep-park.db", "test-sweep-park.db-wal", "test-sweep-park.db-shm"):
     if os.path.exists(name): os.remove(name)
 print("all tests passed")
