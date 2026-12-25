@@ -25,8 +25,9 @@ import signread
 import tickets
 from ingest import DB as DATA_DB, EXPRESS_PARK_URL, POSTED_SWEEP, POSTED_SWEEP_FIELDS, express_park_note
 from rules import (Rule, WEEKDAYS, address_side, answer, apply_curb_side, apply_sign, clock_label,
-                   dated_clock, deadline_label, describe_sweep, holiday_calendar, next_sweep,
-                   parse_days, permit_covers, rule_from_json, rule_topic, to_dict)
+                   dated_clock, deadline_label, describe_sweep, holiday_calendar, needs_side_pick,
+                   next_sweep, parse_days, permit_covers, rule_from_json, rule_topic, sweep_choice_id,
+                   sweep_choices, to_dict)
 from signparse import sign_conflicts
 
 DB = os.environ.get("PARKING_DB", DATA_DB)
@@ -161,7 +162,8 @@ def parse_sweep_weeks(props):
 
 def _sweep_rule(days, start, end, label, source, props):
     bounds = str(props.get("Boundaries") or props.get("boundaries") or "").strip()
-    warn = "Sweeping: both days count as no parking. The city map does not say which curb. Check the sign."
+    warn = ("Sweeping: the city map does not say which curb. "
+            "Tap the schedule on your sign for an exact countdown. Check the sign.")
     if bounds:
         warn += " " + bounds + "."
     return [Rule("no", list(days), start, end, label, source=source, confidence="low",
@@ -172,7 +174,7 @@ def _sweep_rule(days, start, end, label, source, props):
 def sweep_from_props(props):
     """Return (rules, warning). Hours are attached only when the data actually has them.
 
-    Odd_Even is the week of the month, not a curb side. Both posted days stay in force.
+    Odd_Even is the week of the month, not a curb side. Until a side is picked, every overlapping day stays in force.
     """
     posted_time = props.get("Posted_Time") or props.get("posted_time") or ""
     day_text = props.get("Day_Short") or props.get("Posted_Day") or ""
@@ -192,7 +194,8 @@ def sweep_from_props(props):
                 "no", list(w["days"]), int(w["start"]), int(w["end"]), "Street sweeping (check the sign)",
                 source="Posted sweeping routes", confidence="low", skip_holidays=True,
                 also_sweep_holidays=True, topic="sweep", weeks=weeks))
-        return rules, "Sweeping: both days count as no parking. The city map does not say which curb. Check the sign."
+        return rules, ("Sweeping: the city map does not say which curb. "
+                       "Tap the schedule on your sign for an exact countdown. Check the sign.")
     days = parse_days(props.get("Day") or props.get("day") or "")
     if not days:
         legacy = sweep_day(props)
@@ -497,12 +500,15 @@ def block_spaces(address, lat, lng, limit=8):
     return out[:limit]
 
 
-def _sweep_card(rules, lookup, now, side_note):
+def _sweep_card(rules, lookup, now, side_note, choices=None, selected="", pick_needed=False):
     """Driver-facing sweeping card. lookup is live, fallback, or missing."""
     sweeps = [r for r in rules if rule_topic(r) == "sweep"]
     note = "Posted signs always win, and this data can be wrong."
     if side_note:
         note += " " + side_note
+    choices = list(choices or [])
+    selected = (selected or "").strip().lower()
+    picked = next((item for item in choices if item.get("id", "").lower() == selected), None)
     if sweeps:
         hit = next_sweep(sweeps, now)
         nxt, nxt_at = None, None
@@ -516,18 +522,24 @@ def _sweep_card(rules, lookup, now, side_note):
                 nxt = f"Now, until {h}:{mi:02d} {ap}"
             else:
                 nxt = dated_clock(start)
-        if not side_note:
+        if pick_needed and not picked and "tap" not in note.lower():
             note += (" The city data does not say which side of the street is swept on which day. "
-                     "Both days count as no parking. Check the sign.")
+                     "Every posted schedule counts as no parking until you tap the one on your curb.")
+        if "check the sign" not in note.lower():
+            note += " Check the sign."
         return {"status": "found", "window": describe_sweep(sweeps), "next": nxt, "next_at": nxt_at,
-                "detail": "", "note": note, "lookup": lookup}
+                "detail": "", "note": note, "lookup": lookup, "choices": choices,
+                "selected": picked["id"] if picked else "", "needs_pick": bool(pick_needed and not picked),
+                "side_known": bool(picked)}
     if lookup == "missing":
         return {"status": "unknown", "window": "", "next": None, "next_at": None,
                 "detail": "Street sweeping could not be checked. This is not a yes.",
-                "note": note, "lookup": lookup}
+                "note": note, "lookup": lookup, "choices": [], "selected": "",
+                "needs_pick": False, "side_known": False}
     return {"status": "none", "window": "", "next": None, "next_at": None,
             "detail": "No posted sweeping route found here. This street can still be swept.",
-            "note": note, "lookup": lookup}
+            "note": note, "lookup": lookup, "choices": [], "selected": "",
+            "needs_pick": False, "side_known": False}
 
 
 def _sweep_gaps(gaps, card):
@@ -550,9 +562,30 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
     conflict_notes = sign_conflicts(rules, sign) if sign else []
     if sign:
         rules = apply_sign(rules, sign)
+    choices = sweep_choices(rules)
+    pick_needed = needs_side_pick(rules)
     rules, side_note = apply_curb_side(rules, curb_side)
+    selected = ""
+    want = (curb_side or "").strip().lower()
+    if want:
+        for item in choices:
+            if item["id"].lower() == want:
+                selected = item["id"]
+                break
+        if not selected:
+            days = parse_days(want)
+            if len(days) == 1:
+                hits = [item for item in choices if item.get("pickable") and days[0] in (item.get("days") or [])]
+                if len(hits) == 1:
+                    selected = hits[0]["id"]
+            if not selected:
+                kept_ids = {sweep_choice_id(r) for r in rules if rule_topic(r) == "sweep"}
+                pickable_kept = [item for item in choices if item["pickable"] and item["id"] in kept_ids]
+                if len(pickable_kept) == 1 and pick_needed:
+                    selected = pickable_kept[0]["id"]
     out = answer(rules, now)
-    sweeping = _sweep_card(rules, spot.get("sweep_lookup") or "missing", now, side_note)
+    sweeping = _sweep_card(rules, spot.get("sweep_lookup") or "missing", now, side_note,
+                           choices=choices, selected=selected, pick_needed=pick_needed)
     if sweeping["status"] == "unknown" and not any(rule_topic(r) == "sweep" for r in rules):
         if out.get("status") not in ("no", "permit"):
             move, text = out.get("move_by"), out.get("move_by_text")
@@ -619,8 +652,9 @@ def assemble(lat, lng, now, sign=None, has_permit=False, radius=40, searched=Non
         disclaimer=DISCLAIMER, sources=SOURCES, lat=lat, lng=lng,
         checked_at=now.isoformat(), reports=reports,
         payment=citylinks.payment_options(spot.get("space_id"), lat=lat, lng=lng) if spot.get("meter_used") or lat else citylinks.payment_options(lat=lat, lng=lng),
-        saved_permit=saved_permit, curb_side=(curb_side or "").strip().lower(),
+        saved_permit=saved_permit, curb_side=selected or (curb_side or "").strip().lower(),
         sweeping=sweeping, address_side=address_side(spot.get("address")),
+        sweep_choices=choices, needs_side_pick=bool(sweeping.get("needs_pick")),
         block=block_spaces(spot.get("address"), lat, lng) if spot.get("meter_used") else [],
         bus=bus, redflag=rf)
     out["gaps"] = _sweep_gaps(out.get("gaps"), sweeping)
@@ -773,7 +807,12 @@ def park(lat, lng, now, sign=None, has_permit=False, radius=40, sub_id=None, sea
     when = _alarm_at(result, now)
     snapshot = json.dumps({"rules": result.get("rules"), "warnings": result.get("warnings"),
                            "headline": result.get("headline"), "checked_at": result.get("checked_at"),
-                           "bus": result.get("bus"), "redflag": result.get("redflag")})
+                           "bus": result.get("bus"), "redflag": result.get("redflag"),
+                           "curb_side": result.get("curb_side") or "",
+                           "sweep_choices": result.get("sweep_choices") or [],
+                           "needs_side_pick": bool(result.get("needs_side_pick")),
+                           "sign": sign, "has_permit": bool(has_permit), "permits": permits or [],
+                           "sweeping": result.get("sweeping")})
     saved = alarms.save_park(lat, lng, result.get("address") or result.get("segment"), when,
                              result.get("reason"), result.get("headline"), sub_id, now, device_token, settings, snapshot)
     reminders = list(saved["reminders"])
@@ -785,6 +824,65 @@ def park(lat, lng, now, sign=None, has_permit=False, radius=40, sub_id=None, sea
     saved["reminders"] = reminders
     result.update(saved)
     result["alarm_at"] = saved["alarm_at"]
+    return result
+
+
+def _snapshot_dict(row):
+    raw = (row or {}).get("snapshot")
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def park_public(row):
+    """Parked-session JSON for the phone, including the saved curb side."""
+    if not row:
+        return None
+    out = dict(row)
+    snap = _snapshot_dict(row)
+    out["curb_side"] = snap.get("curb_side") or ""
+    out["sweep_choices"] = snap.get("sweep_choices") or []
+    out["needs_side_pick"] = bool(snap.get("needs_side_pick"))
+    out["sweeping"] = snap.get("sweeping")
+    out["sign"] = snap.get("sign")
+    out["has_permit"] = bool(snap.get("has_permit"))
+    return out
+
+
+def update_park_side(park_id, side, now):
+    """Recompute the parked deadline from the chosen sweeping schedule and keep it on the session."""
+    row = alarms.get_park(park_id)
+    if not row or row.get("cancelled"):
+        return None
+    snap = _snapshot_dict(row)
+    result = assemble(row["lat"], row["lng"], now, sign=snap.get("sign"),
+                      has_permit=bool(snap.get("has_permit")), permits=snap.get("permits"),
+                      curb_side=side)
+    if (result.get("bus") or {}).get("alert") and BUS_ALERT not in (result.get("reason") or ""):
+        result["reason"] = ((result.get("reason") or "Bus lane or bus stop").rstrip(".") + ". " + BUS_ALERT).strip()
+    when = _alarm_at(result, now)
+    snapshot = json.dumps({"rules": result.get("rules"), "warnings": result.get("warnings"),
+                           "headline": result.get("headline"), "checked_at": result.get("checked_at"),
+                           "bus": result.get("bus"), "redflag": result.get("redflag"),
+                           "curb_side": result.get("curb_side") or "",
+                           "sweep_choices": result.get("sweep_choices") or [],
+                           "needs_side_pick": bool(result.get("needs_side_pick")),
+                           "sign": snap.get("sign"), "has_permit": bool(snap.get("has_permit")),
+                           "permits": snap.get("permits") or [],
+                           "sweeping": result.get("sweeping")})
+    saved = alarms.reschedule_deadline(park_id, when, result.get("reason"), result.get("headline"), now, snapshot)
+    if not saved:
+        return None
+    result.update(saved)
+    result["alarm_at"] = saved["alarm_at"]
+    result["id"] = park_id
+    result["lat"] = row["lat"]
+    result["lng"] = row["lng"]
+    result["address"] = row.get("address")
     return result
 
 def parked_message(place, when, now, extra=""):
@@ -1039,7 +1137,7 @@ class H(BaseHTTPRequestHandler):
             return self.wfile.write(data)
         one = re.fullmatch(r"/park/([a-f0-9]{32})", path)
         if one:
-            row = alarms.get_park(one.group(1))
+            row = park_public(alarms.get_park(one.group(1)))
             return self.reply(200, row) if row else self.reply(404, {"error": "That parked session is gone. Park again."})
         if path != "/check":
             return self.reply(404, {"error": "use /check?lat=&lng="})
@@ -1088,6 +1186,13 @@ class H(BaseHTTPRequestHandler):
         paid = re.fullmatch(r"/park/([a-f0-9]{32})/paid", path)
         if paid:
             return self.paid_body(paid.group(1), body)
+        side = re.fullmatch(r"/park/([a-f0-9]{32})/side", path)
+        if side:
+            try:
+                result = update_park_side(side.group(1), (body or {}).get("side"), self.when((body or {}).get("at")))
+            except ValueError as e:
+                return self.reply(400, {"error": str(e)})
+            return self.reply(200, result) if result else self.reply(404, {"error": "That parked session is gone."})
         if path == "/push/subscribe":
             return self.subscribe(body)
         cancel = re.fullmatch(r"/park/([a-f0-9]{32})/cancel", path)

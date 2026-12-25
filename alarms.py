@@ -495,6 +495,33 @@ def reschedule_paid(park_id, paid_until, now):
             "reminders": [{"at": i["at"].isoformat(), "kind": i["kind"], "level": i["level"]} for i in fires]}
 
 
+def reschedule_deadline(park_id, move_by, reason, headline, now, snapshot=None):
+    """Move the parked deadline and rebuild unsent alerts. Used after a curb-side pick."""
+    with LOCK:
+        conn = connect()
+        row = conn.execute(
+            "SELECT settings, cancelled FROM parks WHERE id=?", (park_id,)).fetchone()
+        if not row or row[1]:
+            return None
+        conn.execute("DELETE FROM reminders WHERE park_id=? AND sent=0", (park_id,))
+        stamp = move_by.isoformat() if move_by else None
+        if snapshot is None:
+            conn.execute("UPDATE parks SET move_by=?, reason=?, headline=? WHERE id=?",
+                         (stamp, reason or "", headline or "", park_id))
+        else:
+            conn.execute("UPDATE parks SET move_by=?, reason=?, headline=?, snapshot=? WHERE id=?",
+                         (stamp, reason or "", headline or "", snapshot, park_id))
+        fires = plan_alerts(move_by, now, reason or "", row[0]) if move_by else []
+        for item in fires:
+            conn.execute("INSERT INTO reminders(park_id, fire_at, kind, sent) VALUES(?,?,?,0)",
+                         (park_id, item["at"].isoformat(), item["kind"]))
+        conn.commit()
+    return {"ok": True, "id": park_id, "alarm_at": stamp, "reason": reason or "",
+            "headline": headline or "",
+            "reminders": [{"at": i["at"].isoformat(), "kind": i["kind"],
+                           "minutes_before": i["minutes_before"], "level": i["level"]} for i in fires]}
+
+
 def get_park(park_id):
     conn = connect()
     row = conn.execute(

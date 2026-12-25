@@ -59,6 +59,9 @@ input,select{width:100%;font:inherit;color:var(--ink);background:var(--card);bor
 .warn{border-left:6px solid var(--limit)}
 .buswarn{border-left:6px solid var(--no)}
 .sweepcard{border-left:6px solid var(--permit);margin-top:10px}
+.sidepick{border-left:6px solid var(--permit);margin-top:10px}
+.sidepick button{margin-top:10px}
+.sidepick button[aria-pressed="true"]{background:var(--permit);color:#fff;border-color:var(--permit)}
 button.paybig,a.paybig{font-size:1.2rem;padding:20px 14px;min-height:64px}
 .day{margin-top:10px}
 .day h3{margin:0 0 6px;font-size:1rem}
@@ -134,6 +137,7 @@ var timers = [];
 var nag = null;
 var audioCtx = null;
 var KEY = "la-park-v1";
+var pickedSide = "";
 
 function esc(s){return String(s == null ? "" : s).replace(/[&<>"]/g, function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
 function say(t){out.innerHTML = '<div class="box">'+esc(t)+'</div>'}
@@ -247,6 +251,8 @@ function windowRow(prefix, daysName, days){
 }
 function show(d, gpsNote){
   spot = d;
+  if (d && d.sweeping && d.sweeping.selected) pickedSide = d.sweeping.selected;
+  else if (d && d.curb_side && String(d.curb_side).indexOf("sweep:") === 0) pickedSide = d.curb_side;
   var cls = {ok:"ok", limit:"limit", permit:"permit", no:"no"}[d.status] || "unknown";
   var h = '<div class="sign '+cls+'" id="answer" tabindex="-1"><span class="word">'+esc(d.answer_word || "Unknown")+'</span>';
   h += '<p>'+esc(d.headline || "")+'</p>';
@@ -260,6 +266,7 @@ function show(d, gpsNote){
   if (d.searched) h += '<p>Searched near '+esc(d.searched)+'.</p>';
   h += '</div>';
   h += sweepCard(d);
+  h += sidePicker(d);
   if (d.bus && d.bus.alert) {
     h += '<div class="box buswarn"><p class="eyebrow">Bus lane camera</p><p><b>'+esc(d.bus.headline)+'</b></p><p>'+esc(d.bus.detail)+'</p>';
     if (d.bus.able_url) h += '<a class="btn alt" href="'+esc(d.bus.able_url)+'">LADOT: bus lane cameras</a></div>';
@@ -285,7 +292,6 @@ function show(d, gpsNote){
     } else {
       h += '<button id="park" type="button">I parked here</button>';
     }
-    h += sidePicker(d);
     if (d.block && d.block.length) {
       h += '<h2>This block</h2><ul class="spots">';
       d.block.forEach(function(s){
@@ -364,13 +370,7 @@ function show(d, gpsNote){
   if (nearby) nearby.addEventListener("click", findNearby);
   var garages = document.getElementById("garages");
   if (garages) garages.addEventListener("click", function(){ renderGarages(spot.lat, spot.lng, document.getElementById("garagebox")); });
-  document.querySelectorAll("[data-side]").forEach(function(btn){
-    btn.addEventListener("click", function(){
-      var side = btn.getAttribute("data-side") || "";
-      if (side) localStorage.setItem("la-curb-side", side); else localStorage.removeItem("la-curb-side");
-      recheck(false);
-    });
-  });
+  bindSidePicker(function(){ recheck(false); });
   [["rep-temp","temp_no_parking"],["rep-meter","broken_meter"],["rep-tow","enforcement"]].forEach(function(pair){
     var btn = document.getElementById(pair[0]);
     if (btn) btn.addEventListener("click", function(){sendReport(pair[1])});
@@ -530,7 +530,10 @@ function savePark(){
       var saved = {id:d.id, alarm_at:d.alarm_at, reason:d.reason, headline:d.headline, address:d.address || d.segment,
         lat:body.lat, lng:body.lng, sign:body.sign, has_permit:body.has_permit, reminders:d.reminders || [],
         meter: !!spot.meter_used, space_id: spot.space_id || "", bus: (spot && spot.bus) || d.bus || null,
-        redflag: (spot && spot.redflag) || d.redflag || null};
+        redflag: (spot && spot.redflag) || d.redflag || null, side: d.curb_side || savedSide(),
+        sweep_choices: d.sweep_choices || (d.sweeping && d.sweeping.choices) || [],
+        needs_side_pick: !!(d.needs_side_pick || (d.sweeping && d.sweeping.needs_pick)),
+        sweeping: d.sweeping || null};
       localStorage.setItem(KEY, JSON.stringify(saved));
       showParked(saved);
     })
@@ -556,6 +559,7 @@ function showParked(saved){
   } else {
     h += '<div id="redflagbox"></div>';
   }
+  h += sidePicker({sweeping: saved.sweeping || {choices: saved.sweep_choices || [], selected: saved.side || "", needs_pick: !!saved.needs_side_pick}, curb_side: saved.side || "", parked: true});
   if (saved.bus && saved.bus.alert) {
     h += '<div class="box buswarn"><p class="eyebrow">Bus lane camera</p><p>'+esc(saved.bus.detail || saved.bus.warning || "")+'</p></div>';
   }
@@ -596,6 +600,9 @@ function showParked(saved){
   document.getElementById("snooze").addEventListener("click", function(){snooze(saved)});
   document.getElementById("silence").addEventListener("click", function(){clearTimers(); this.hidden = true});
   watchRedFlag(saved);
+  bindSidePicker(function(side){ updateParkedSide(saved, side); });
+  var parkedBox = document.getElementById("parked");
+  if (parkedBox && parkedBox.scrollIntoView) parkedBox.scrollIntoView({block:"start"});
   if (!when) {
     (saved.reminders || []).forEach(function(r){
       if (r.kind !== "bus") return;
@@ -636,7 +643,12 @@ function showParked(saved){
     if (!el) return;
     var ms = when.getTime() - Date.now();
     var clock = document.getElementById("movetime");
-    if (clock) clock.textContent = "Move by " + when.toLocaleString("en-US", {weekday:"short", hour:"numeric", minute:"2-digit", timeZone:"America/Los_Angeles"});
+    if (clock) {
+      var far = (when.getTime() - Date.now()) >= 6 * 24 * 60 * 60 * 1000;
+      var opts = {weekday:"short", hour:"numeric", minute:"2-digit", timeZone:"America/Los_Angeles"};
+      if (far) { opts.month = "short"; opts.day = "numeric"; }
+      clock.textContent = "Move by " + when.toLocaleString("en-US", opts);
+    }
     if (ms <= 0) { el.textContent = "Now"; document.title = "Move the car now"; return; }
     var s = Math.floor(ms / 1000), hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60;
     var pad = function(n){return (n < 10 ? "0" : "") + n};
@@ -744,7 +756,7 @@ function b64ToBuf(s){
   return a;
 }
 function checkGps(){
-  signPhotos = []; scanId = null;
+  signPhotos = []; scanId = null; pickedSide = "";
   go.disabled = true;
   say("Finding your location…");
   if (!navigator.geolocation) { say("This browser can’t share your location. Type an address instead."); go.disabled = false; return; }
@@ -761,7 +773,7 @@ function checkGps(){
   }, {enableHighAccuracy:true, timeout:15000, maximumAge:10000});
 }
 function byAddress(){
-  signPhotos = []; scanId = null;
+  signPhotos = []; scanId = null; pickedSide = "";
   var a = document.getElementById("addr").value.trim();
   if (!a) { say("Type an address first."); return; }
   say("Checking Los Angeles rules. The first check can take a minute while the server wakes up…");
@@ -780,21 +792,44 @@ function restore(){
   if (id && (!saved || saved.id !== id)) {
     fetch("/park/"+id).then(function(r){if(!r.ok) throw 0; return r.json()}).then(function(row){
       if (!row || row.cancelled || !row.move_by) return;
-      showParked({id: row.id, alarm_at: row.move_by, reason: row.reason, headline: row.headline, address: row.address, lat: row.lat, lng: row.lng});
+      pickedSide = row.curb_side || "";
+      showParked({id: row.id, alarm_at: row.move_by, reason: row.reason, headline: row.headline, address: row.address, lat: row.lat, lng: row.lng,
+        side: row.curb_side || "", sweep_choices: row.sweep_choices || [], needs_side_pick: !!row.needs_side_pick, sweeping: row.sweeping || null});
     }).catch(function(){});
     return;
   }
   if (!saved || !saved.alarm_at) return;
   if (new Date(saved.alarm_at).getTime() < Date.now() - 60*60*1000) return;
+  pickedSide = saved.side || "";
   showParked(saved);
   fetch("/park/"+saved.id).then(function(r){
-    if (r.status !== 404) return;
-    return fetch("/park", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({
-      lat: saved.lat, lng: saved.lng, sign: saved.sign, has_permit: saved.has_permit
-    })}).then(function(res){return res.json()}).then(function(d){
-      if (!d.id) return;
-      saved.id = d.id; saved.alarm_at = d.alarm_at || saved.alarm_at;
+    if (r.status === 404) {
+      return fetch("/park", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({
+        lat: saved.lat, lng: saved.lng, sign: saved.sign, has_permit: saved.has_permit, side: saved.side || ""
+      })}).then(function(res){return res.json()}).then(function(d){
+        if (!d.id) return;
+        saved.id = d.id; saved.alarm_at = d.alarm_at || saved.alarm_at;
+        saved.side = d.curb_side || saved.side || "";
+        saved.sweep_choices = d.sweep_choices || saved.sweep_choices;
+        saved.needs_side_pick = !!d.needs_side_pick;
+        saved.sweeping = d.sweeping || saved.sweeping;
+        localStorage.setItem(KEY, JSON.stringify(saved));
+        showParked(saved);
+      });
+    }
+    if (!r.ok) return;
+    return r.json().then(function(row){
+      if (!row || row.cancelled) return;
+      saved.alarm_at = row.move_by || saved.alarm_at;
+      saved.reason = row.reason || saved.reason;
+      saved.headline = row.headline || saved.headline;
+      saved.side = row.curb_side || saved.side || "";
+      saved.sweep_choices = row.sweep_choices || saved.sweep_choices;
+      saved.needs_side_pick = !!row.needs_side_pick;
+      saved.sweeping = row.sweeping || saved.sweeping;
+      pickedSide = saved.side || "";
       localStorage.setItem(KEY, JSON.stringify(saved));
+      showParked(saved);
     });
   }).catch(function(){});
 }
@@ -934,7 +969,7 @@ function savePermitName(name){
   if (list.indexOf(name) < 0) list.push(name);
   localStorage.setItem("la-permits", JSON.stringify(list));
 }
-function savedSide(){ return localStorage.getItem("la-curb-side") || ""; }
+function savedSide(){ return pickedSide || ""; }
 function withPermits(url){
   var list = savedPermits();
   if (list.length) url += (url.indexOf("?") >= 0 ? "&" : "?") + "permits=" + encodeURIComponent(list.join("|"));
@@ -958,16 +993,52 @@ function sweepCard(d){
   else h += '</div>';
   return h;
 }
+function pickableChoices(d){
+  var s = (d && d.sweeping) || {};
+  var list = s.choices || d.sweep_choices || [];
+  return list.filter(function(item){ return item && item.pickable; });
+}
 function sidePicker(d){
-  var current = savedSide();
-  var hint = "The city sweeping map does not say which curb gets which day. Both days count as no parking. Check the sign.";
-  if (d.address_side) hint += " The nearest block face starts with an " + d.address_side + " number.";
-  var h = '<div class="box"><p><b>Which side did you park on?</b></p><p class="hint">'+esc(hint)+' Saving a side does not drop a sweeping day. Left and right are from the driver’s seat, facing the direction you parked.</p><div class="chips">';
-  ["odd","even","left","right"].forEach(function(name){
-    h += '<button type="button" class="alt" data-side="'+name+'">'+(current===name?"✓ ":"")+name+'</button>';
+  var choices = pickableChoices(d);
+  if (choices.length < 2) return "";
+  var current = (d && (d.curb_side || (d.sweeping && d.sweeping.selected))) || savedSide();
+  var hint = "This block has more than one posted sweeping schedule. Tap the one on your curb sign. Until you pick, both count as no parking and the countdown stays early.";
+  if (d && d.parked && current) hint = "This countdown uses only the sweeping schedule you tapped. Tap another if you picked the wrong curb.";
+  else if (current) hint = "The countdown uses only this curb’s sweeping window. Tap another schedule if the sign on this curb is different.";
+  var h = '<div class="box sidepick"><p><b>Which sweeping sign is on your curb?</b></p><p class="hint">'+esc(hint)+'</p>';
+  choices.forEach(function(item){
+    var on = current && current === item.id;
+    h += '<button type="button" class="alt" data-side="'+esc(item.id)+'" aria-pressed="'+(on ? "true" : "false")+'">'+(on ? "✓ " : "")+esc(item.label)+'</button>';
   });
-  h += '<button type="button" class="alt" data-side="">Not sure</button></div></div>';
+  h += '<button type="button" class="alt" data-side="" aria-pressed="'+(current ? "false" : "true")+'">Not sure — warn about both</button></div>';
   return h;
+}
+function bindSidePicker(onPick){
+  document.querySelectorAll("[data-side]").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      pickedSide = btn.getAttribute("data-side") || "";
+      onPick(pickedSide);
+    });
+  });
+}
+function updateParkedSide(saved, side){
+  if (!saved || !saved.id) return;
+  fetch("/park/"+saved.id+"/side", {method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({side: side || ""})})
+    .then(function(r){if(!r.ok) throw 0; return r.json()})
+    .then(function(d){
+      saved.side = d.curb_side || side || "";
+      saved.alarm_at = d.alarm_at || d.move_by || saved.alarm_at;
+      saved.reason = d.reason || saved.reason;
+      saved.headline = d.headline || saved.headline;
+      saved.reminders = d.reminders || [];
+      saved.sweep_choices = d.sweep_choices || saved.sweep_choices;
+      saved.needs_side_pick = !!d.needs_side_pick;
+      saved.sweeping = d.sweeping || saved.sweeping;
+      pickedSide = saved.side || "";
+      localStorage.setItem(KEY, JSON.stringify(saved));
+      showParked(saved);
+    }).catch(function(){ window.alert("Couldn’t update the sweeping side. Try again."); });
 }
 function reportLabel(kind){
   return {temp_no_parking:"Temporary no-parking", broken_meter:"Broken meter", enforcement:"Enforcement or tow truck"}[kind] || kind;

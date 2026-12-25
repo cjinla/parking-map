@@ -46,7 +46,7 @@ class Rule:
     rate: str = ""
     rate_type: str = ""       # FLAT | TOD | JUMP | ""
     topic: str = ""           # meter | sweep | tow | permit | curb | ""
-    side: str = ""            # "" | odd | even | left | right (signs only; city sweep data has no side)
+    side: str = ""            # "" | odd | even | left | right when a rule actually names a curb
     weeks: list = None        # None = every week; [1, 3] or [2, 4] are weeks of the month. No 5th week.
 
 
@@ -277,17 +277,110 @@ def address_side(address):
     return "odd" if int(m.group(1)) % 2 else "even"
 
 
+def sweep_choice_id(rule):
+    """Stable id for one posted sweeping window, used by the side picker."""
+    days = ",".join(str(int(d)) for d in (rule.days or []))
+    weeks = ",".join(str(int(w)) for w in sorted({int(w) for w in (rule.weeks or [])}))
+    return f"sweep:{days}:{int(rule.start)}:{int(rule.end)}:{weeks}"
+
+
+def sweep_side_pickable(rule):
+    """A one-day posted window is one curb's schedule. Multi-day area routes stay in force."""
+    return rule_topic(rule) == "sweep" and len(rule.days or []) == 1
+
+
+def sweep_choices(rules):
+    """Distinct sweeping windows at this pin, in the order they were loaded."""
+    out, seen = [], set()
+    for rule in rules or []:
+        if rule_topic(rule) != "sweep":
+            continue
+        cid = sweep_choice_id(rule)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append({
+            "id": cid,
+            "label": describe_sweep([rule]),
+            "days": list(rule.days),
+            "start": rule.start,
+            "end": rule.end,
+            "weeks": list(rule.weeks) if rule.weeks else None,
+            "pickable": sweep_side_pickable(rule),
+            "side": rule.side or "",
+        })
+    out.sort(key=lambda item: ((item["days"] or [9])[0], item["start"], item["end"], item["id"]))
+    return out
+
+
+def needs_side_pick(rules):
+    """True when two or more one-day sweeping schedules apply and the driver must pick a curb."""
+    return sum(1 for item in sweep_choices(rules) if item["pickable"]) >= 2
+
+
+def _side_choice(choice):
+    return (choice or "").strip().lower()
+
+
+def _match_named_side(rules, want):
+    """Honor odd/even/left/right only when every sweeping rule actually names a side."""
+    sweeps = [r for r in rules if rule_topic(r) == "sweep"]
+    if want not in ("odd", "even", "left", "right") or not sweeps:
+        return None
+    if any((r.side or "").lower() not in ("odd", "even", "left", "right") for r in sweeps):
+        return None
+    hits = [r for r in sweeps if (r.side or "").lower() == want]
+    return hits or None
+
+
+def _match_sweep_choice(rules, want):
+    """Match a picker id, or a weekday when exactly one pickable window uses that day."""
+    if not want or want in ("unsure", "both", "not sure", "none"):
+        return None
+    pickable = [r for r in rules if sweep_side_pickable(r)]
+    for rule in pickable:
+        if sweep_choice_id(rule).lower() == want:
+            return rule
+    days = parse_days(want)
+    if len(days) == 1:
+        hits = [r for r in pickable if days[0] in r.days]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
 def apply_curb_side(rules, choice):
-    """Keep every city sweeping window. The feed does not say which curb gets which day."""
+    """Keep only the picked curb's sweeping window when the driver has chosen a side.
+
+    City posted-route polygons do not name a curb. Odd_Even is the week of the
+    month. GPS is not tight enough to prove which side the car is on. Until a
+    schedule is picked, every candidate window stays in force.
+    """
     sweeps = [r for r in rules if rule_topic(r) == "sweep"]
     if not sweeps:
-        return rules, ""
-    note = ("The city data does not say which side of the street is swept on which day. "
-            "Both days count as no parking. Check the sign.")
-    want = (choice or "").strip().lower()
-    if want in ("odd", "even", "left", "right"):
-        note = "Your " + want + " side is saved. " + note
-    return list(rules), note
+        return list(rules), ""
+    want = _side_choice(choice)
+    named = _match_named_side(rules, want)
+    if named is not None:
+        keep_ids = {sweep_choice_id(r) for r in named}
+        kept = [r for r in rules if rule_topic(r) != "sweep" or sweep_choice_id(r) in keep_ids]
+        return kept, "Using the " + want + " side only. Check the sign."
+    matched = _match_sweep_choice(rules, want)
+    if matched is not None:
+        keep = sweep_choice_id(matched)
+        kept = []
+        for rule in rules:
+            if rule_topic(rule) != "sweep" or not sweep_side_pickable(rule) or sweep_choice_id(rule) == keep:
+                kept.append(rule)
+        return kept, ("Using only this curb’s sweeping window: " + describe_sweep([matched]) +
+                      ". Check the sign.")
+    if needs_side_pick(rules):
+        note = ("Tap the schedule on your curb sign for an exact countdown. "
+                "Until then, every posted schedule counts as no parking.")
+        if want in ("odd", "even", "left", "right"):
+            note = ("The city map does not match odd, even, left, or right to a sweeping day. " + note)
+        return list(rules), note
+    return list(rules), ""
 
 
 def permit_covers(district, saved):

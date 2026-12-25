@@ -486,14 +486,14 @@ nospeed = [
     {"t": 52, "lat": 34.04051, "lng": -118.24001, "speed": None},
 ]
 assert parkdetect.should_prompt(nospeed) is True
-from rules import address_side, apply_curb_side
+from rules import address_side, apply_curb_side, sweep_choice_id, sweep_choices, needs_side_pick
 assert address_side("801 AGATHA ST") == "odd" and address_side("800 AGATHA ST") == "even"
 odd = Rule("no", [0], 60, 240, "odd sweep", topic="sweep", side="odd")
 even = Rule("no", [2], 60, 240, "even sweep", topic="sweep", side="even")
 kept, note = apply_curb_side([odd, even], "odd")
-assert [r.label for r in kept] == ["odd sweep", "even sweep"] and "both days" in note.lower() and "check the sign" in note.lower()
+assert [r.label for r in kept] == ["odd sweep"] and "odd side" in note.lower()
 plain, unspecified = apply_curb_side([Rule("no", [0], 60, 240, "area", topic="sweep")], "left")
-assert len(plain) == 1 and "both days" in unspecified.lower() and "saved" in unspecified.lower()
+assert len(plain) == 1 and unspecified == ""
 sided, _warn = server.sweep_from_props({"Posted_Time": "1 am - 4 am", "Day_Short": "Wed", "Odd_Even": "odd", "Route": "Skid Row W"})
 assert sided[0].side == "" and sided[0].weeks == [1, 3]
 sweep_five = alarms.alert_content("5", "E 7TH ST", "Street sweeping (DT 2)", "abc")
@@ -862,7 +862,29 @@ assert "Posted signs always win" in posted["sweeping"]["note"] and "wrong" in po
 assert posted["answer_word"] == "Yes" and posted["move_by"].startswith("2026-12-11T08:00")
 kept_side = server.assemble(34.08, -118.26, echo_now, curb_side="odd")
 assert kept_side["sweeping"]["window"] == posted["sweeping"]["window"]
-assert "both days" in kept_side["sweeping"]["note"].lower()
+assert kept_side["sweeping"]["needs_pick"] is True
+assert "tap" in kept_side["sweeping"]["note"].lower()
+assert len([c for c in kept_side["sweeping"]["choices"] if c["pickable"]]) == 2
+thu_id = next(c["id"] for c in posted["sweeping"]["choices"] if c["days"] == [3])
+fri_id = next(c["id"] for c in posted["sweeping"]["choices"] if c["days"] == [4])
+thu_only = server.assemble(34.08, -118.26, echo_now, curb_side=thu_id)
+assert thu_only["sweeping"]["window"] == "Thu 8–10 AM, 2nd & 4th weeks", thu_only["sweeping"]
+assert thu_only["sweeping"]["next"] == "Thu Dec 24 8:00 AM", thu_only["sweeping"]
+assert thu_only["move_by"].startswith("2026-12-24T08:00"), thu_only
+assert thu_only["sweeping"]["needs_pick"] is False and thu_only["curb_side"] == thu_id
+fri_only = server.assemble(34.08, -118.26, echo_now, curb_side=fri_id)
+assert fri_only["sweeping"]["window"] == "Fri 8–10 AM, 2nd & 4th weeks", fri_only["sweeping"]
+assert fri_only["move_by"].startswith("2026-12-11T08:00"), fri_only
+assert needs_side_pick(echo_rules) and sweep_choice_id(echo_rules[0]) == thu_id
+assert [c["label"] for c in sweep_choices(echo_rules)] == [
+    "Thu 8–10 AM, 2nd & 4th weeks", "Fri 8–10 AM, 2nd & 4th weeks"]
+assert [c["label"] for c in sweep_choices(list(reversed(echo_rules)))] == [
+    "Thu 8–10 AM, 2nd & 4th weeks", "Fri 8–10 AM, 2nd & 4th weeks"]
+picked_rules, picked_note = apply_curb_side(echo_rules, thu_id)
+assert [r.days for r in picked_rules] == [[3]] and "Thursday" not in picked_note
+assert "Thu 8–10 AM" in picked_note
+fallback_rules, fallback_note = apply_curb_side(echo_rules, "")
+assert len(fallback_rules) == 2 and "tap" in fallback_note.lower()
 bare = server.assemble(34.20, -118.50, echo_now)
 assert bare["sweeping"]["status"] == "none", bare.get("sweeping")
 assert bare["sweeping"]["detail"] == "No posted sweeping route found here. This street can still be swept."
@@ -878,6 +900,31 @@ sweep_ics = alarms.build_ics(sweep_saved["id"], datetime.fromisoformat(sweep_sav
                              "Move your car", sweep_saved["reason"])
 assert "DTSTART:20261211T160000Z" in sweep_ics and "TRIGGER:-PT60M" in sweep_ics
 assert "TRIGGER:-PT15M" in sweep_ics and "TRIGGER:-PT5M" in sweep_ics
+thu_park = server.park(34.08, -118.26, at("2026-12-10T12:00"), curb_side=thu_id)
+assert thu_park["move_by"].startswith("2026-12-24T08:00"), thu_park
+assert thu_park["curb_side"] == thu_id
+thu_row = server.park_public(alarms.get_park(thu_park["id"]))
+assert thu_row["curb_side"] == thu_id and thu_row["move_by"].startswith("2026-12-24T08:00")
+thu_ics = alarms.build_ics(thu_park["id"], datetime.fromisoformat(thu_park["move_by"]),
+                           "Move your car", thu_park["reason"])
+assert "DTSTART:20261224T160000Z" in thu_ics
+unsure_park = server.park(34.08, -118.26, at("2026-12-10T12:00"))
+assert unsure_park["move_by"].startswith("2026-12-11T08:00"), unsure_park
+assert unsure_park["needs_side_pick"] is True
+updated = server.update_park_side(unsure_park["id"], thu_id, at("2026-12-10T12:05"))
+assert updated["move_by"].startswith("2026-12-24T08:00"), updated
+assert updated["curb_side"] == thu_id
+reloaded = server.park_public(alarms.get_park(unsure_park["id"]))
+assert reloaded["curb_side"] == thu_id and reloaded["move_by"].startswith("2026-12-24T08:00")
+back = server.update_park_side(unsure_park["id"], "", at("2026-12-10T12:06"))
+assert back["move_by"].startswith("2026-12-11T08:00"), back
+assert back["needs_side_pick"] is True
+area = Rule("no", [0, 1, 2, 3, 4], 60, 240, "Downtown sweep", topic="sweep", weeks=[1, 2, 3, 4, 5])
+mixed, _mixed_note = apply_curb_side([area] + echo_rules, thu_id)
+assert any(r.label == "Downtown sweep" for r in mixed)
+assert [r.days for r in mixed if r.days == [3]] == [[3]]
+assert not any(r.days == [4] for r in mixed)
+assert needs_side_pick([area]) is False
 
 # A meter with no sweeping table and no live lookup stays Unknown, and keeps the meter deadline.
 meterdb = sqlite3.connect("meteronly.db")
